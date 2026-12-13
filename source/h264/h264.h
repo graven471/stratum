@@ -324,6 +324,7 @@ static inline const char* h264_result_str(h264_result r)
   return "SZ_H264_UNKNOWN";
 }
 
+sz_define_void_result(h264_void_result, h264_result);
 sz_define_result(h264_sps_result, struct h264_sequence_parameter_set, h264_result);
 sz_define_result(h264_pps_result, struct h264_picture_parameter_set, h264_result);
 sz_define_result(h264_slice_result, h264_slice_header, h264_result);
@@ -331,11 +332,11 @@ sz_define_result(h264_slice_result, h264_slice_header, h264_result);
 sz_no_discard h264_sps_result h264_parse_sps(sz_span data);
 sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_sequence_parameter_set sps_table[32]);
 
-sz_no_discard h264_slice_result h264_parse_slice(sz_span data,
-    const struct h264_sequence_parameter_set             sps_table[32],
-    const struct h264_picture_parameter_set              pps_table[256],
-    const u8                                             nal_unit_type,
-    const u8                                             nal_ref_idc);
+sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
+    const struct h264_sequence_parameter_set                    sps_table[32],
+    const struct h264_picture_parameter_set                     pps_table[256],
+    const u8                                                    nal_unit_type,
+    const u8                                                    nal_ref_idc);
 
-h264_result h264_prepare_for_frame(size_t payload_capacity, h264_frame_t* frame);
+h264_result h264_prepare_for_frame(usize payload_capacity, h264_frame_t* frame);
 h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet* _Nonnull packet, h264_frame_t* frame);

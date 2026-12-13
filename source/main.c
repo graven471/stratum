@@ -12,6 +12,7 @@
 #include <rte_ip4.h>
 #include <rte_launch.h>
 #include <rte_lcore.h>
+#include <rte_log.h>
 #include <rte_mbuf.h>
 #include <rte_mbuf_core.h>
 #include <rte_memory.h>
@@ -43,7 +44,6 @@
 #include "sz/common.h"
 #include "sz/span.h"
 #include "sz/sz_types.h"
-#include "sz/sz_vector.h"
 #include "vk/vk_init.h"
 
 typedef struct
@@ -184,13 +184,19 @@ int main(int argc, char** argv)
         continue;
 
       // if(unlikely(b_is_initialized && rtp_pkt.sequence_number != out_of_order_test.expected))
-      //   // handle OoD
       //   printf("missing packet prev = %u, expected = %u, got = %u\n", out_of_order_test.prev_seq_num,
       //       out_of_order_test.expected, rtp_pkt.sequence_number);
 
       // wip
-      if(h264_get_frame(&decoder, &rtp_pkt, &h264_frame) != SZ_H264_OK)
+      const h264_result frame_result = h264_get_frame(&decoder, &rtp_pkt, &h264_frame);
+
+      if(unlikely(frame_result != SZ_H264_OK))
+      {
+#ifdef DEBUG_BUILD
+        // RTE_LOG(ERR, USER1, "failed to get frame error %s\n", h264_result_str(frame_result));
+#endif
         continue;
+      }
 
       if(rtp_pkt.marker)
       {

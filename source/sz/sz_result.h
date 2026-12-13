@@ -4,7 +4,7 @@
 #error "sz: requires GCC or Clang"
 #endif
 
-#include <stdlib.h>
+#include "sz/log.h"
 
 #define sz_define_result(name, T, E)                                                                                   \
   typedef struct                                                                                                       \
@@ -25,6 +25,24 @@
 
 #define sz_value(r) ((r).data)
 #define sz_error(r) ((r).error)
+
+/* when working with function that only does validation but does not return anything */
+typedef struct
+{
+} sz_unit;
+
+#define sz_define_void_result(name, E) sz_define_result(name, sz_unit, E)
+
+/* useful utility */
+#define SZ_CHECK(condition, result_type, error_code)                                                                   \
+  do                                                                                                                   \
+  {                                                                                                                    \
+    if(unlikely(condition))                                                                                            \
+    {                                                                                                                  \
+      SZ_DEBUG_LOG("Check failed: %s | Error: %s", #condition, #error_code);                                           \
+      return sz_err(result_type, error_code);                                                                          \
+    }                                                                                                                  \
+  } while(0)
 
 #define sz_unwrap(r)                                                                                                   \
   __extension__({                                                                                                      \

@@ -182,4 +182,4 @@ static inline sz_reader_span_result sz_reader_read_bytes(sz_reader* self, const 
   return sz_ok(sz_reader_span_result, span);
 }
 
-[[clang::unavailable("unimplemented")]] static inline void sz_reader_subreader(const sz_reader* self, const usize n) {}
+// [[clang::unavailable("unimplemented")]] static inline void sz_reader_subreader(const sz_reader* self, const usize n) {}

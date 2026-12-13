@@ -14,7 +14,6 @@
 
 #include <sys/types.h>
 
-#include "bit_reader.h"
 #include "rtp/parser.h"
 #include "sz/arena.h"
 #include "sz/common.h"
@@ -51,12 +50,12 @@ typedef enum
   H264_NAL_AUD         = 9,
 } h264_nal_content_type_t;
 
-[[clang::internal_linkage, clang::always_inline]] static inline nal_packet_type_t get_nal_packet_type(u8 nal)
+static inline nal_packet_type_t get_nal_packet_type(u8 nal)
 {
   return nal_type_table[nal & 0x1F];
 }
 
-[[clang::internal_linkage]] static void handle_nal_single(sz_span rtp_payload, h264_frame_t* frame)
+static void handle_nal_single(sz_span rtp_payload, h264_frame_t* frame)
 {
   /*
      0                   1                   2                   3
@@ -74,7 +73,7 @@ typedef enum
     RFC 6184 section 5.6
    */
 
-  u8* ptr = sz_arena_alloc(&frame->arena, rtp_payload.len);
+  u8* ptr = sz_arena_alloc(&frame->arena, rtp_payload.len + 3);
   if(!ptr)  // todo: handle error
     return;
 
@@ -85,7 +84,7 @@ typedef enum
   rte_memcpy(ptr + 3, rtp_payload.ptr, rtp_payload.len);
 }
 
-[[clang::internal_linkage]] static void handle_nal_fu_a(sz_span rtp_payload)
+static void handle_nal_fu_a(sz_span rtp_payload)
 {
   /*
      this payload type allows fragmenting a NAL unit into several RTP packets.
@@ -151,6 +150,27 @@ h264_result h264_prepare_for_frame(usize payload_capacity, h264_frame_t* frame)
   if(sz_arena_init(&cfg, &frame->arena) != 0)
     return SZ_H264_MEMORY_ERROR;
   return SZ_H264_OK;
+}
+
+typedef struct
+{
+  const u8* data;
+  u64       size_bits;
+  u64       pos;  // current bit position
+  bool      err;
+} bitreader;
+
+static __always_inline void br_init(bitreader* br, const u8* data, usize size_bytes)
+{
+  br->data      = data;
+  br->size_bits = (u64)size_bytes * 8;
+  br->pos       = 0;
+  br->err       = false;
+}
+
+static __always_inline unsigned get_bit(const u8* data, u64 pos)
+{
+  return (data[pos >> 3] >> (7 - (pos & 7))) & 1u;
 }
 
 static bool read_ue_slow(bitreader* br, u32* out)
@@ -389,26 +409,76 @@ static inline struct h264_vui h264_vui_parameters(bitreader* br)
   return vui;
 }
 
+// returns zero when failed otherwise returns number of bytes copied into dst
+static inline usize nal_to_rbsp_scalar(u8* dst, const u8* src, usize len)
+{
+  if(unlikely(len == 0 || dst == nullptr || src == nullptr))
+    return 0;
+  /*
+      0  1  2  3  4  5  6  7  8  9  10  11  12  13  14  15  16
+      0h 0h 33 4d 5A 00 00 03 01 0h 0h  0f  00  00  03  02  0H
+      |__________________|  n |__________________|   n  |____|
+          copy these          ^  copy these             ^ copy these
+                               src after 1 run           src after sec run
+
+     [0............6] [7] [8............13] [14] [15.............16]
+        COPY         SKIP      COPY         SKIP       COPY
+     */
+  usize zeros         = 0;
+  usize bytes_written = 0;
+
+  for(usize i = 0; i < len; ++i)
+  {
+    if(zeros == 0x02 && src[i] == 0x03 && i < (len - 1) && src[i + 1] <= 0x03)
+    {
+      __builtin_memcpy(dst, src, i);
+      dst += i;
+      bytes_written += i;
+      src += (i + 1);
+      len -= (i + 1);
+      zeros = 0;
+      i     = 0;
+    }
+
+    if(src[i] == 0)
+      ++zeros;
+    else
+      zeros = 0;
+  }
+
+  // copy the remaining bytes when loop finishes without encountering another EBP
+  if(len > 0)
+  {
+    __builtin_memcpy(dst, src, len);
+    bytes_written += len;
+  }
+
+  return bytes_written;
+}
+
 sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
 {
   // (note): all fields inside sps is Inferred to 0 when not present.
   struct h264_sequence_parameter_set sps = {};
 
-  sps.profile_idc          = data.ptr[0];
-  sps.constraint_set_flags = data.ptr[1];
-  sps.level_idc            = data.ptr[2];
+  u8    rbsp_data[data.len + 7] = {};
+  usize rbsp_len                = nal_to_rbsp_scalar(rbsp_data, data.ptr, data.len);
+
+  SZ_CHECK(rbsp_len == 0, h264_sps_result, SZ_H264_INTERNAL_ERROR); /* (todo): add nal_to_rbsp error */
 
   bitreader bit_reader;
-  br_init(&bit_reader, data.ptr + 3, data.len - 3);
+  br_init(&bit_reader, rbsp_data, rbsp_len);
 
 #define ue_s() read_ue_s(&bit_reader)
 #define se_s() read_se_s(&bit_reader)
 #define u_s(n) read_u(&bit_reader, n)
 
+  sps.profile_idc          = u_s(8);
+  sps.constraint_set_flags = u_s(8);
+  sps.level_idc            = u_s(8);
   sps.seq_parameter_set_id = ue_s();
 
-  if(unlikely(sps.seq_parameter_set_id > 31))
-    return sz_err(h264_sps_result, SZ_H264_INVALID_SYNTAX);
+  SZ_CHECK(sps.seq_parameter_set_id > 31, h264_sps_result, SZ_H264_INVALID_SYNTAX);
 
   switch(sps.profile_idc)
   {
@@ -428,8 +498,7 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
     case H264_PROFILE_MFC_DEPTH_HIGH:
       sps.chroma_format_idc = ue_s();
 
-      if(unlikely(sps.chroma_format_idc > 3))
-        return sz_err(h264_sps_result, SZ_H264_INVALID_SYNTAX);
+      SZ_CHECK(sps.chroma_format_idc > 3, h264_sps_result, SZ_H264_INVALID_SYNTAX);
 
       /* Inferred to be 0 when not present. */
       if(sps.chroma_format_idc == 3)
@@ -439,8 +508,7 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
       sps.bit_depth_luma_minus8   = ue_s();
       sps.bit_depth_chroma_minus8 = ue_s();
 
-      if(unlikely(sps.bit_depth_luma_minus8 > 6 || sps.bit_depth_chroma_minus8 > 6))
-        return sz_err(h264_sps_result, SZ_H264_INVALID_SYNTAX);
+      SZ_CHECK(sps.bit_depth_luma_minus8 > 6 || sps.bit_depth_chroma_minus8 > 6, h264_sps_result, SZ_H264_INVALID_SYNTAX);
 
       sps.qpprime_y_zero_transform_bypass_flag = u_s(1);
       sps.seq_scaling_matrix_present_flag      = u_s(1);
@@ -474,14 +542,12 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
   sps.pic_order_cnt_type        = ue_s();
 
   /* The value of pic_order_cnt_type shall be in the range of 0 to 2, inclusive. */
-  if(unlikely(sps.pic_order_cnt_type > 2))
-    return sz_err(h264_sps_result, SZ_H264_INVALID_SYNTAX);
+  SZ_CHECK(sps.pic_order_cnt_type > 2, h264_sps_result, SZ_H264_INVALID_SYNTAX);
 
   if(sps.pic_order_cnt_type == 0)
   {
     /* specs says: The value of log2_max_pic_order_cnt_lsb_minus4 shall be in the range of 0 to 12, inclusive. */
-    if(unlikely((sps.log2_max_pic_order_cnt_lsb_minus4 = ue_s()) > 12))
-      return sz_err(h264_sps_result, SZ_H264_INVALID_SYNTAX);
+    SZ_CHECK((sps.log2_max_pic_order_cnt_lsb_minus4 = ue_s()) > 12, h264_sps_result, SZ_H264_INVALID_SYNTAX);
 
     sps.max_pic_order_cnt_lsb = 1u << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
   }
@@ -491,21 +557,19 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
     sps.offset_for_non_ref_pic           = se_s();
     sps.offset_for_top_to_bottom_field   = se_s();
 
-    if(unlikely(sps.offset_for_non_ref_pic == INT32_MIN || sps.offset_for_top_to_bottom_field == INT32_MIN))
-      return sz_err(h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
+    SZ_CHECK(sps.offset_for_non_ref_pic == INT32_MIN || sps.offset_for_top_to_bottom_field == INT32_MIN,
+        h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
 
     sps.num_ref_frames_in_pic_order_cnt_cycle = ue_s();
-  }
 
-  if(unlikely(sps.num_ref_frames_in_pic_order_cnt_cycle > 255))
-    return sz_err(h264_sps_result, SZ_H264_ERR_BAD_REF_FRAMES);
+    SZ_CHECK(sps.num_ref_frames_in_pic_order_cnt_cycle > 255, h264_sps_result, SZ_H264_ERR_BAD_REF_FRAMES);
 
-  for(u32 i = 0; i < sps.num_ref_frames_in_pic_order_cnt_cycle; ++i)
-  {
-    sps.offset_for_ref_frame[i] = se_s();
+    for(u32 i = 0; i < sps.num_ref_frames_in_pic_order_cnt_cycle; ++i)
+    {
+      sps.offset_for_ref_frame[i] = se_s();
 
-    if(unlikely(sps.offset_for_ref_frame[i] == INT32_MIN))
-      return sz_err(h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
+      SZ_CHECK(sps.offset_for_ref_frame[i] == INT32_MIN, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
+    }
   }
 
   sps.max_num_ref_frames                   = ue_s();
@@ -519,8 +583,8 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
     sps.mb_adaptive_frame_field_flag = u_s(1);
 
   sps.direct_8x8_inference_flag = u_s(1);
-  if(unlikely(sps.frame_mbs_only_flag == 0 && sps.direct_8x8_inference_flag != 1))
-    return sz_err(h264_sps_result, SZ_H264_INVALID_SYNTAX);
+
+  SZ_CHECK(sps.frame_mbs_only_flag == 0 && sps.direct_8x8_inference_flag != 1, h264_sps_result, SZ_H264_INVALID_SYNTAX);
 
   sps.frame_cropping_flag = u_s(1);
 
@@ -540,6 +604,8 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
     sps.vui_present = true;
   }
 
+  SZ_CHECK(bit_reader.err, h264_sps_result, SZ_H264_ERR_TRUNCATED);
+
   // derived variables
   sps.qp_bd_offset_y = 6 * (i32)sps.bit_depth_luma_minus8;
   sps.qp_bd_offset_c = 6 * (i32)sps.bit_depth_chroma_minus8;
@@ -556,11 +622,7 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
   const u32 max_dpb_mbs             = max_dpb_mbs_table[b_is_level_1b ? 9 : sps.level_idc];
   sps.max_dbp_frames                = sz_min(max_dpb_mbs / (pic_width_in_mbs * frame_height_in_mbps), (u32)16);
 
-  if(unlikely(sps.max_num_ref_frames > sps.max_dbp_frames))
-    return sz_err(h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
-
-  if(unlikely(bit_reader.err))
-    return sz_err(h264_sps_result, SZ_H264_ERR_TRUNCATED);
+  SZ_CHECK(sps.max_num_ref_frames > sps.max_dbp_frames, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
 
 #undef ue_s
 #undef se_s
@@ -570,24 +632,23 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
 }
 
 /* A.2 profiles in Annex A */
-h264_result static inline h264_validate_profile(const struct h264_sequence_parameter_set* sps,
-    const struct h264_picture_parameter_set*                                              pps,
-    const struct h264_slice_header*                                                       slice_hdr,
-    const u8                                                                              nal_unit_type)
+h264_void_result static inline h264_validate_profile(const struct h264_sequence_parameter_set* sps,
+    const struct h264_picture_parameter_set*                                                   pps,
+    const struct h264_slice_header*                                                            slice_hdr,
+    const u8                                                                                   nal_unit_type)
 {
   const u8 slice_type = slice_hdr->slice_type % 5;
   switch(sps->profile_idc)
   {
     case H264_PROFILE_BASELINE:
-      if(unlikely(nal_unit_type != H264_NAL_SLICE && nal_unit_type != H264_NAL_IDR))
-        return SZ_H264_ERR_BAD_NAL;
+      SZ_CHECK(nal_unit_type != H264_NAL_SLICE && nal_unit_type != H264_NAL_IDR, h264_void_result, SZ_H264_ERR_BAD_NAL);
 
-      if(unlikely((slice_type != H264_SLICE_I && slice_type != H264_SLICE_P) || sps->frame_mbs_only_flag != 1))
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK((slice_type != H264_SLICE_I && slice_type != H264_SLICE_P) || sps->frame_mbs_only_flag != 1,
+          h264_void_result, SZ_H264_INVALID_SYNTAX);
 
-      if(unlikely((pps->weighted_pred_flag != 0 && pps->weighted_bipred_idc != 0) || pps->entropy_coding_mode_flag != 0
-                  || pps->num_slice_groups_minus1 > 7))
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK((pps->weighted_pred_flag != 0 && pps->weighted_bipred_idc != 0) || pps->entropy_coding_mode_flag != 0
+                   || pps->num_slice_groups_minus1 > 7,
+          h264_void_result, SZ_H264_INVALID_SYNTAX);
 
       /* (todo): The syntax elements transform_8x8_mode_flag, pic_scaling_matrix_present_flag, and
       second_chroma_qp_index_offset shall not be present in picture parameter sets. */
@@ -597,11 +658,10 @@ h264_result static inline h264_validate_profile(const struct h264_sequence_param
       break;
 
     case H264_PROFILE_MAIN:
-      if(unlikely(slice_type != H264_SLICE_I && slice_type != H264_SLICE_P && slice_type != H264_SLICE_B))
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK(slice_type != H264_SLICE_I && slice_type != H264_SLICE_P && slice_type != H264_SLICE_B, h264_void_result,
+          SZ_H264_INVALID_SYNTAX);
 
-      if(unlikely(nal_unit_type != H264_NAL_SLICE && nal_unit_type != H264_NAL_IDR))
-        return SZ_H264_ERR_BAD_NAL;
+      SZ_CHECK(nal_unit_type != H264_NAL_SLICE && nal_unit_type != H264_NAL_IDR, h264_void_result, SZ_H264_ERR_BAD_NAL);
 
       /* (todo): Arbitrary slice order is not allowed. */
 
@@ -609,8 +669,7 @@ h264_result static inline h264_validate_profile(const struct h264_sequence_param
       qpprime_y_zero_transform_bypass_flag, and seq_scaling_matrix_present_flag shall not be present in sequence
       parameter sets. */
 
-      if(pps->num_slice_groups_minus1 != 0 || pps->redundant_pic_cnt_present_flag != 0)
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK(pps->num_slice_groups_minus1 != 0 || pps->redundant_pic_cnt_present_flag != 0, h264_void_result, SZ_H264_INVALID_SYNTAX);
 
       /* (todo): The syntax elements transform_8x8_mode_flag, pic_scaling_matrix_present_flag, and
       second_chroma_qp_index_offset shall not be present in picture parameter sets. */
@@ -620,31 +679,27 @@ h264_result static inline h264_validate_profile(const struct h264_sequence_param
       break;
 
     case H264_PROFILE_HIGH:
-      if(unlikely(slice_type != H264_SLICE_I && slice_type != H264_SLICE_P && slice_type != H264_SLICE_B))
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK(slice_type != H264_SLICE_I && slice_type != H264_SLICE_P && slice_type != H264_SLICE_B, h264_void_result,
+          SZ_H264_INVALID_SYNTAX);
 
-      if(unlikely(nal_unit_type != H264_NAL_SLICE && nal_unit_type != H264_NAL_IDR))
-        return SZ_H264_ERR_BAD_NAL;
+      SZ_CHECK(nal_unit_type != H264_NAL_SLICE && nal_unit_type != H264_NAL_IDR, h264_void_result, SZ_H264_ERR_BAD_NAL);
 
-      if(unlikely(pps->num_slice_groups_minus1 != 0 || pps->redundant_pic_cnt_present_flag != 0))
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK(pps->num_slice_groups_minus1 != 0 || pps->redundant_pic_cnt_present_flag != 0, h264_void_result, SZ_H264_INVALID_SYNTAX);
 
-      if(unlikely(sps->chroma_format_idc > 1 || sps->bit_depth_luma_minus8 != 0 || sps->bit_depth_chroma_minus8 != 0
-                  || sps->qpprime_y_zero_transform_bypass_flag != 0))
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK(sps->chroma_format_idc > 1 || sps->bit_depth_luma_minus8 != 0 || sps->bit_depth_chroma_minus8 != 0
+                   || sps->qpprime_y_zero_transform_bypass_flag != 0,
+          h264_void_result, SZ_H264_INVALID_SYNTAX);
 
       break;
 
     case H264_PROFILE_EXTENDED:
-      if(unlikely(sps->direct_8x8_inference_flag != 1))
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK(sps->direct_8x8_inference_flag != 1, h264_void_result, SZ_H264_INVALID_SYNTAX);
 
       /* (todo): The syntax elements chroma_format_idc, bit_depth_luma_minus8, bit_depth_chroma_minus8,
       qpprime_y_zero_transform_bypass_flag, and seq_scaling_matrix_present_flag shall not be present in sequence
       parameter sets */
 
-      if(pps->entropy_coding_mode_flag != 0 || pps->num_slice_groups_minus1 > 7)
-        return SZ_H264_INVALID_SYNTAX;
+      SZ_CHECK(pps->entropy_coding_mode_flag != 0 || pps->num_slice_groups_minus1 > 7, h264_void_result, SZ_H264_INVALID_SYNTAX);
 
       break;
 
@@ -652,7 +707,7 @@ h264_result static inline h264_validate_profile(const struct h264_sequence_param
       break;
   }
 
-  return SZ_H264_OK;
+  return sz_ok(h264_void_result, {});
 }
 
 static void h264_vui_dump(const struct h264_vui* vui)
@@ -915,52 +970,6 @@ static inline void h264_slice_header_dump(const struct h264_slice_header* slice_
   printf("\n===============================================\n");
 }
 
-// returns zero when failed otherwise returns number of bytes copied into dst
-static inline usize nal_to_rbsp_scalar(u8* dst, const u8* src, usize len)
-{
-  if(len == 0 || dst == nullptr || src == nullptr)
-    return 0;
-  /*
-      0  1  2  3  4  5  6  7  8  9  10  11  12  13  14  15  16
-      0h 0h 33 4d 5A 00 00 03 01 0h 0h  0f  00  00  03  02  0H
-      |__________________|  n |__________________|   n  |____|
-          copy these          ^  copy these             ^ copy these
-                               src after 1 run           src after sec run
-
-     [0............6] [7] [8............13] [14] [15.............16]
-        COPY         SKIP      COPY         SKIP       COPY
-     */
-  usize zeros         = 0;
-  usize bytes_written = 0;
-
-  for(usize i = 0; i < len; ++i)
-  {
-    if(zeros == 0x02 && src[i] == 0x03 && i < (len - 1) && src[i + 1] <= 0x03)
-    {
-      __builtin_memcpy(dst, src, i);
-      dst += i;
-      bytes_written += i;
-      src += (i + 1);
-      len -= (i + 1);
-      zeros = 0;
-      i     = 0;
-    }
-
-    if(src[i] == 0)
-      ++zeros;
-    else
-      zeros = 0;
-  }
-
-  // copy the remaining bytes when loop finishes without encountering another EBP
-  if(len > 0)
-  {
-    __builtin_memcpy(dst, src, len);
-    bytes_written += len;
-  }
-
-  return bytes_written;
-}
 
 [[clang::unavailable("WIP")]] static inline void nal_to_rbsp_avx2(u8* dst, const u8* src, usize len)
 {
@@ -1093,8 +1102,7 @@ sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_seq
 
   usize rbsp_len = nal_to_rbsp_scalar(rbsp_data, data.ptr, data.len);
 
-  if(unlikely(rbsp_len == 0))
-    return sz_err(h264_pps_result, SZ_H264_INTERNAL_ERROR); /* (todo): add nal_to_rbsp error */
+  SZ_CHECK(rbsp_len == 0, h264_pps_result, SZ_H264_INTERNAL_ERROR); /* (todo): add nal_to_rbsp error */
 
   bitreader br;
   br_init(&br, rbsp_data, rbsp_len);
@@ -1106,44 +1114,36 @@ sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_seq
   pps.pic_parameter_set_id = ue_s();
   pps.seq_parameter_set_id = ue_s();
 
-  if(unlikely(pps.pic_parameter_set_id > 255 || pps.seq_parameter_set_id > 31))
-    return sz_err(h264_pps_result, SZ_H264_INVALID_SYNTAX);
+  SZ_CHECK(pps.pic_parameter_set_id > 255 || pps.seq_parameter_set_id > 31, h264_pps_result, SZ_H264_INVALID_SYNTAX);
 
   pps.entropy_coding_mode_flag                     = u_s(1);
   pps.bottom_field_pic_order_in_frame_present_flag = u_s(1);
   pps.num_slice_groups_minus1                      = ue_s();
 
   // we don't support FMO
-  if(pps.num_slice_groups_minus1 != 0)
-    return sz_err(h264_pps_result, SZ_H264_UNSUPPORTED_FMO);
-
-  if(unlikely(pps.num_slice_groups_minus1 > 7))
-    return sz_err(h264_pps_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(pps.num_slice_groups_minus1 != 0, h264_pps_result, SZ_H264_UNSUPPORTED_FMO);
 
   const struct h264_sequence_parameter_set* sps = &sps_table[pps.seq_parameter_set_id];
 
-  if(unlikely((pps.num_ref_idx_l0_default_active_minus1 = ue_s()) > 31 || (pps.num_ref_idx_l1_default_active_minus1 = ue_s()) > 31))
-    return sz_err(h264_pps_result, SZ_H264_INVALID_SYNTAX);
+  SZ_CHECK((pps.num_ref_idx_l0_default_active_minus1 = ue_s()) > 31 || (pps.num_ref_idx_l1_default_active_minus1 = ue_s()) > 31,
+      h264_pps_result, SZ_H264_INVALID_SYNTAX);
 
   pps.weighted_pred_flag = u_s(1);
 
-  if(unlikely((pps.weighted_bipred_idc = u_s(2)) > 2))
-    return sz_err(h264_pps_result, SZ_H264_INVALID_SYNTAX);
+  SZ_CHECK((pps.weighted_bipred_idc = u_s(2)) > 2, h264_pps_result, SZ_H264_INVALID_SYNTAX);
 
   pps.pic_init_qp_minus26 = se_s();
 
-  if(unlikely(pps.pic_init_qp_minus26 < -(26 + sps->qp_bd_offset_y) || pps.pic_init_qp_minus26 > 25))
-    return sz_err(h264_pps_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(pps.pic_init_qp_minus26 < -(26 + sps->qp_bd_offset_y) || pps.pic_init_qp_minus26 > 25, h264_pps_result,
+      SZ_H264_ERR_OUT_OF_RANGE);
 
   pps.pic_init_qs_minus26 = se_s();
 
-  if(unlikely(pps.pic_init_qs_minus26 < -26 || pps.pic_init_qs_minus26 > 25))
-    return sz_err(h264_pps_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(pps.pic_init_qs_minus26 < -26 || pps.pic_init_qs_minus26 > 25, h264_pps_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   pps.chroma_qp_index_offset = se_s();
 
-  if(unlikely(pps.chroma_qp_index_offset < -12 || pps.chroma_qp_index_offset > 12))
-    return sz_err(h264_pps_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(pps.chroma_qp_index_offset < -12 || pps.chroma_qp_index_offset > 12, h264_pps_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   pps.deblocking_filter_control_present_flag = u_s(1);
   pps.constrained_intra_pred_flag            = u_s(1);
@@ -1165,23 +1165,21 @@ sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_seq
           if(i < 6)
             pps.use_default_scaling_matrix_4x4_flag[i] = scaling_list(&br, pps.scaling_list4x4[i], 16);
           else
-            pps.use_default_scaling_matrix_8x8_flag[i - 6] = scaling_list(&br, pps.scaling_list4x4[i - 6], 64);
+            pps.use_default_scaling_matrix_8x8_flag[i - 6] = scaling_list(&br, pps.scaling_list8x8[i - 6], 64);
         }  // <- if pps.pic_scaling_list_present_flag[i]
       }  // <- for loop
     }  // <- if pps.pic_scaling_matrix_present_flag
 
     pps.second_chroma_qp_index_offset = se_s();
 
-    if(unlikely(pps.second_chroma_qp_index_offset < -12 || pps.second_chroma_qp_index_offset > 12))
-      return sz_err(h264_pps_result, SZ_H264_ERR_OUT_OF_RANGE);
-    else
-      pps.second_chroma_qp_index_offset = pps.chroma_qp_index_offset;
+    SZ_CHECK(pps.second_chroma_qp_index_offset < -12 || pps.second_chroma_qp_index_offset > 12, h264_pps_result, SZ_H264_ERR_OUT_OF_RANGE);
+
+    pps.second_chroma_qp_index_offset = pps.chroma_qp_index_offset;
   }  // <- more_rbsp_data(&br)
 
   //(todo): rbsp_trailing_bits()
 
-  if(br.err)
-    return sz_err(h264_pps_result, SZ_H264_ERR_TRUNCATED);
+  SZ_CHECK(br.err, h264_pps_result, SZ_H264_ERR_TRUNCATED);
 
 #undef ue_s
 #undef se_s
@@ -1190,7 +1188,7 @@ sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_seq
   return sz_ok(h264_pps_result, pps);
 }
 
-static inline h264_result ref_pic_list_mvc_modification(bitreader* br, struct h264_slice_header* slice_hdr)
+static inline h264_void_result ref_pic_list_mvc_modification(bitreader* br, struct h264_slice_header* slice_hdr)
 {
 #define ue_s() read_ue_s(br)
 #define u_s(n) read_u(br, n)
@@ -1217,7 +1215,7 @@ static inline h264_result ref_pic_list_mvc_modification(bitreader* br, struct h2
             break;
 
           default:
-            return SZ_H264_INVALID_SYNTAX;
+            return sz_err(h264_void_result, SZ_H264_INVALID_SYNTAX);
         }
       } /* <- while loop */
     } /* <- if (ref_pic_list_modification_flag_l0) */
@@ -1242,7 +1240,7 @@ static inline h264_result ref_pic_list_mvc_modification(bitreader* br, struct h2
             break;
 
           default:
-            return SZ_H264_INVALID_SYNTAX;
+            return sz_err(h264_void_result, SZ_H264_INVALID_SYNTAX);
         }
       }
     }
@@ -1251,10 +1249,10 @@ static inline h264_result ref_pic_list_mvc_modification(bitreader* br, struct h2
 #undef ue_s
 #undef u_s
 
-  return SZ_H264_OK;
+  return sz_ok(h264_void_result, {});
 }
 
-static inline h264_result ref_pic_list_modification(bitreader* br, struct h264_slice_header* slice_hdr)
+static inline h264_void_result ref_pic_list_modification(bitreader* br, struct h264_slice_header* slice_hdr)
 {
 #define ue_s() read_ue_s(br)
 #define u_s(n) read_u(br, n)
@@ -1279,7 +1277,7 @@ static inline h264_result ref_pic_list_modification(bitreader* br, struct h264_s
             break;
 
           default:
-            return SZ_H264_INVALID_SYNTAX;
+            return sz_err(h264_void_result, SZ_H264_INVALID_SYNTAX);
         }
       } /* <- while loop */
     } /* <- if (ref_pic_list_modification_flag_l0) */
@@ -1302,7 +1300,7 @@ static inline h264_result ref_pic_list_modification(bitreader* br, struct h264_s
             break;
 
           default:
-            return SZ_H264_INVALID_SYNTAX;
+            return sz_err(h264_void_result, SZ_H264_INVALID_SYNTAX);
         }
       }
     }
@@ -1311,12 +1309,12 @@ static inline h264_result ref_pic_list_modification(bitreader* br, struct h264_s
 #undef ue_s
 #undef u_s
 
-  return SZ_H264_OK;
+  return sz_ok(h264_void_result, {});
 }
 
-sz_no_discard static inline h264_result pred_weight_table(bitreader* br,
-    const struct h264_sequence_parameter_set*                        sps,
-    struct h264_slice_header*                                        slice_hdr)
+sz_no_discard static inline h264_void_result pred_weight_table(bitreader* br,
+    const struct h264_sequence_parameter_set*                             sps,
+    struct h264_slice_header*                                             slice_hdr)
 {
 #define ue_s() read_ue_s(br)
 #define se_s() read_se_s(br)
@@ -1325,8 +1323,8 @@ sz_no_discard static inline h264_result pred_weight_table(bitreader* br,
   struct h264_pred_weight_table* const weight_table = &slice_hdr->pred_weight_table;
   weight_table->luma_log2_weight_denom              = ue_s();
 
-  if(unlikely(weight_table->luma_log2_weight_denom < 0 || weight_table->luma_log2_weight_denom > 7))
-    return SZ_H264_ERR_OUT_OF_RANGE;
+  SZ_CHECK(weight_table->luma_log2_weight_denom < 0 || weight_table->luma_log2_weight_denom > 7, h264_void_result,
+      SZ_H264_ERR_OUT_OF_RANGE);
 
   const u8 chroma_array_type = sps->separate_colour_plane_flag ? 0 : sps->chroma_format_idc;
 
@@ -1334,8 +1332,8 @@ sz_no_discard static inline h264_result pred_weight_table(bitreader* br,
   {
     weight_table->chroma_log2_weight_denom = ue_s();
 
-    if(unlikely(weight_table->chroma_log2_weight_denom < 0 || weight_table->chroma_log2_weight_denom > 7))
-      return SZ_H264_ERR_OUT_OF_RANGE;
+    SZ_CHECK(weight_table->chroma_log2_weight_denom < 0 || weight_table->chroma_log2_weight_denom > 7, h264_void_result,
+        SZ_H264_ERR_OUT_OF_RANGE);
   }
 
   for(u32 i = 0; i <= slice_hdr->num_ref_idx_l0_active_minus1; ++i)
@@ -1346,9 +1344,9 @@ sz_no_discard static inline h264_result pred_weight_table(bitreader* br,
       weight_table->luma_weight_l0[i] = se_s();
       weight_table->luma_offset_l0[i] = se_s();
 
-      if(weight_table->luma_weight_l0[i] < -128 || weight_table->luma_weight_l0[i] > 127
-          || weight_table->luma_offset_l0[i] < -128 || weight_table->luma_offset_l0[i] > 127)
-        return SZ_H264_ERR_OUT_OF_RANGE;
+      SZ_CHECK(weight_table->luma_weight_l0[i] < -128 || weight_table->luma_weight_l0[i] > 127
+                   || weight_table->luma_offset_l0[i] < -128 || weight_table->luma_offset_l0[i] > 127,
+          h264_void_result, SZ_H264_ERR_OUT_OF_RANGE);
     }
     else
     {
@@ -1366,9 +1364,9 @@ sz_no_discard static inline h264_result pred_weight_table(bitreader* br,
           weight_table->chroma_weight_l0[i][j] = se_s();
           weight_table->chroma_offset_l0[i][j] = se_s();
 
-          if(weight_table->chroma_weight_l0[i][j] < -128 || weight_table->chroma_weight_l0[i][j] > 127
-              || weight_table->chroma_offset_l0[i][j] < -128 || weight_table->chroma_offset_l0[i][j] > 127)
-            return SZ_H264_ERR_OUT_OF_RANGE;
+          SZ_CHECK(weight_table->chroma_weight_l0[i][j] < -128 || weight_table->chroma_weight_l0[i][j] > 127
+                       || weight_table->chroma_offset_l0[i][j] < -128 || weight_table->chroma_offset_l0[i][j] > 127,
+              h264_void_result, SZ_H264_ERR_OUT_OF_RANGE);
         }
       }
       else
@@ -1394,9 +1392,9 @@ sz_no_discard static inline h264_result pred_weight_table(bitreader* br,
         weight_table->luma_weight_l1[i] = se_s();
         weight_table->luma_offset_l1[i] = se_s();
 
-        if(weight_table->luma_weight_l1[i] < -128 || weight_table->luma_weight_l1[i] > 127
-            || weight_table->luma_offset_l1[i] < -128 || weight_table->luma_offset_l1[i] > 127)
-          return SZ_H264_ERR_OUT_OF_RANGE;
+        SZ_CHECK(weight_table->luma_weight_l1[i] < -128 || weight_table->luma_weight_l1[i] > 127
+                     || weight_table->luma_offset_l1[i] < -128 || weight_table->luma_offset_l1[i] > 127,
+            h264_void_result, SZ_H264_ERR_OUT_OF_RANGE);
       }
       else
       {
@@ -1416,9 +1414,9 @@ sz_no_discard static inline h264_result pred_weight_table(bitreader* br,
             weight_table->chroma_weight_l1[i][j] = se_s();
             weight_table->chroma_offset_l1[i][j] = se_s();
 
-            if(weight_table->chroma_weight_l1[i][j] < -128 || weight_table->chroma_weight_l1[i][j] > 127
-                || weight_table->chroma_offset_l1[i][j] < -128 || weight_table->chroma_offset_l1[i][j] > 127)
-              return SZ_H264_ERR_OUT_OF_RANGE;
+            SZ_CHECK(weight_table->chroma_weight_l1[i][j] < -128 || weight_table->chroma_weight_l1[i][j] > 127
+                         || weight_table->chroma_offset_l1[i][j] < -128 || weight_table->chroma_offset_l1[i][j] > 127,
+                h264_void_result, SZ_H264_ERR_OUT_OF_RANGE);
           }
         }
         else
@@ -1438,13 +1436,13 @@ sz_no_discard static inline h264_result pred_weight_table(bitreader* br,
 #undef se_s
 #undef u_s
 
-  return SZ_H264_OK;
+  return sz_ok(h264_void_result, {});
 }
 
-sz_no_discard static inline h264_result dec_ref_pic_marking(bitreader* br,
-    const u8                                                           idr_pic_flag,
-    const struct h264_sequence_parameter_set*                          sps,
-    struct h264_slice_header*                                          slice_hdr)
+sz_no_discard static inline h264_void_result dec_ref_pic_marking(bitreader* br,
+    const u8                                                                idr_pic_flag,
+    const struct h264_sequence_parameter_set*                               sps,
+    struct h264_slice_header*                                               slice_hdr)
 {
 #define ue_s() read_ue_s(br)
 #define u_s(n) read_u(br, n)
@@ -1454,9 +1452,9 @@ sz_no_discard static inline h264_result dec_ref_pic_marking(bitreader* br,
   if(idr_pic_flag)
   {
     pic_marking->no_output_of_prior_pics_flag = u_s(1);
+    pic_marking->long_term_reference_flag     = u_s(1);
 
-    if(sps->max_num_ref_frames == 0 && (pic_marking->long_term_reference_flag = u_s(1)) != 0)
-      return SZ_H264_INVALID_SYNTAX;
+    SZ_CHECK(sps->max_num_ref_frames == 0 && pic_marking->long_term_reference_flag != 0, h264_void_result, SZ_H264_INVALID_SYNTAX);
   }
   else
   {
@@ -1469,8 +1467,7 @@ sz_no_discard static inline h264_result dec_ref_pic_marking(bitreader* br,
 
       while((op = ue_s()) != 0)
       {
-        if(pic_marking->mmco_count >= H264_MAX_MMCO_COUNT)
-          return SZ_H264_ERR_OUT_OF_RANGE;
+        SZ_CHECK(pic_marking->mmco_count >= H264_MAX_MMCO_COUNT, h264_void_result, SZ_H264_ERR_OUT_OF_RANGE);
 
         h264_mmco* const mmco = &pic_marking->mmco[pic_marking->mmco_count];
 
@@ -1490,8 +1487,9 @@ sz_no_discard static inline h264_result dec_ref_pic_marking(bitreader* br,
         if(mmco->memory_management_control_operation == 4)
         {
           mmco->max_long_term_frame_idx_plus1 = ue_s();
-          if(unlikely(mmco->max_long_term_frame_idx_plus1 < 0 || mmco->max_long_term_frame_idx_plus1 > sps->max_num_ref_frames))
-            return SZ_H264_ERR_OUT_OF_RANGE;
+
+          SZ_CHECK(mmco->max_long_term_frame_idx_plus1 < 0 || mmco->max_long_term_frame_idx_plus1 > sps->max_num_ref_frames,
+              h264_void_result, SZ_H264_ERR_OUT_OF_RANGE);
         }
 
         ++pic_marking->mmco_count;
@@ -1502,20 +1500,19 @@ sz_no_discard static inline h264_result dec_ref_pic_marking(bitreader* br,
 #undef ue_s
 #undef u_s
 
-  return SZ_H264_OK;
+  return sz_ok(h264_void_result, {});
 }
 
-sz_no_discard h264_slice_result h264_parse_slice(sz_span data,
-    const struct h264_sequence_parameter_set             sps_table[32],
-    const struct h264_picture_parameter_set              pps_table[256],
-    const u8                                             nal_unit_type,
-    const u8                                             nal_ref_idc)
+sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
+    const struct h264_sequence_parameter_set                    sps_table[32],
+    const struct h264_picture_parameter_set                     pps_table[256],
+    const u8                                                    nal_unit_type,
+    const u8                                                    nal_ref_idc)
 {
-  u8          rbsp_data[data.len] = {};
-  const usize rbsp_len            = nal_to_rbsp_scalar(rbsp_data, data.ptr, data.len);
+  u8          rbsp_data[data.len + 7] = {};
+  const usize rbsp_len                = nal_to_rbsp_scalar(rbsp_data, data.ptr, data.len);
 
-  if(unlikely(rbsp_len == 0))
-    return sz_err(h264_slice_result, SZ_H264_INTERNAL_ERROR);
+  SZ_CHECK(rbsp_len == 0, h264_slice_result, SZ_H264_INTERNAL_ERROR);
 
   sz_span rbsp = sz_span_make(rbsp_data, rbsp_len);
 
@@ -1533,25 +1530,20 @@ sz_no_discard h264_slice_result h264_parse_slice(sz_span data,
   slice_hdr.slice_type               = ue_s();
   slice_hdr.pic_parameter_set_id     = ue_s();
 
-  if(unlikely(slice_hdr.pic_parameter_set_id > 255))
-    return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(slice_hdr.pic_parameter_set_id > 255, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
-  if(unlikely(slice_hdr.slice_type > 9))
-    return sz_err(h264_slice_result, SZ_H264_INTERNAL_ERROR);
+  SZ_CHECK(slice_hdr.slice_type > 9, h264_slice_result, SZ_H264_INTERNAL_ERROR);
 
   const struct h264_picture_parameter_set*  pps = &pps_table[slice_hdr.pic_parameter_set_id];
   const struct h264_sequence_parameter_set* sps = &sps_table[pps->seq_parameter_set_id];
 
   const u32 slice_type = slice_hdr.slice_type % 5;
 
-  if(unlikely((nal_unit_type == 5 || sps->max_num_ref_frames == 0) && (slice_type != H264_SLICE_I && slice_type != H264_SLICE_SI)))
-    return sz_err(h264_slice_result, SZ_H264_INVALID_SYNTAX);
+  SZ_CHECK((nal_unit_type == 5 || sps->max_num_ref_frames == 0) && (slice_type != H264_SLICE_I && slice_type != H264_SLICE_SI),
+      h264_slice_result, SZ_H264_INVALID_SYNTAX);
 
   if(sps->separate_colour_plane_flag == 1)
-  {
-    if(unlikely((slice_hdr.color_plane_id = u_s(2)) > 2))
-      return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
-  }
+    SZ_CHECK((slice_hdr.color_plane_id = u_s(2)) > 2, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   slice_hdr.frame_num = u_s(sps->log2_max_frame_num_minus4 + 4);
 
@@ -1568,16 +1560,15 @@ sz_no_discard h264_slice_result h264_parse_slice(sz_span data,
       When two consecutive access units in decoding order are both IDR access units,
       the value of idr_pic_id in the slices of the first such IDR access unit shall differ from
       the idr_pic_id in the second such IDR access unit */
-    if(unlikely((slice_hdr.idr_pic_id = ue_s()) > UINT16_MAX))
-      return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+    SZ_CHECK((slice_hdr.idr_pic_id = ue_s()) > UINT16_MAX, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
   }
 
   if(sps->pic_order_cnt_type == 0)
   {
     slice_hdr.pic_order_cnt_lsb = u_s(sps->log2_max_pic_order_cnt_lsb_minus4 + 4);
 
-    if(unlikely(slice_hdr.pic_order_cnt_lsb < 0 || slice_hdr.pic_order_cnt_lsb > (sps->max_pic_order_cnt_lsb - 1)))
-      return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+    SZ_CHECK(slice_hdr.pic_order_cnt_lsb < 0 || slice_hdr.pic_order_cnt_lsb > (sps->max_pic_order_cnt_lsb - 1),
+        h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
     if(pps->bottom_field_pic_order_in_frame_present_flag && !slice_hdr.field_pic_flag)
     {
@@ -1592,21 +1583,16 @@ sz_no_discard h264_slice_result h264_parse_slice(sz_span data,
 
   if(sps->pic_order_cnt_type == 1 && !sps->delta_pic_order_always_zero_flag)
   {
-    if(unlikely((slice_hdr.delta_pic_order_cnt[0] = se_s()) == INT32_MIN))
-      return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+    SZ_CHECK((slice_hdr.delta_pic_order_cnt[0] = se_s()) == INT32_MIN, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
     if(pps->bottom_field_pic_order_in_frame_present_flag && !slice_hdr.field_pic_flag)
-    {
-      if(unlikely((slice_hdr.delta_pic_order_cnt[1] = se_s()) == INT32_MIN))
-        return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
-    }
+      SZ_CHECK((slice_hdr.delta_pic_order_cnt[1] = se_s()) == INT32_MIN, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
   }
 
   if(pps->redundant_pic_cnt_present_flag)
   {
     /* we don't support redundant coded pictures. */
-    if((slice_hdr.redundant_pic_cnt = ue_s()) != 0)
-      return sz_err(h264_slice_result, SZ_H264_UNSUPPORTED_FEATURE);
+    SZ_CHECK((slice_hdr.redundant_pic_cnt = ue_s()) != 0, h264_slice_result, SZ_H264_UNSUPPORTED_FEATURE);
   }
 
   if(slice_type == H264_SLICE_B)
@@ -1630,47 +1616,34 @@ sz_no_discard h264_slice_result h264_parse_slice(sz_span data,
     }
   }
 
-  if(slice_hdr.num_ref_idx_l0_active_minus1 > 31 || slice_hdr.num_ref_idx_l1_active_minus1 > 31)
-    return sz_err(h264_slice_result, SZ_H264_INVALID_SYNTAX);
+  SZ_CHECK(slice_hdr.num_ref_idx_l0_active_minus1 > 31 || slice_hdr.num_ref_idx_l1_active_minus1 > 31,
+      h264_slice_result, SZ_H264_INVALID_SYNTAX);
 
   if(nal_unit_type == 20 || nal_unit_type == 21)
-  {
-    if(ref_pic_list_mvc_modification(&br, &slice_hdr) != SZ_H264_OK)
-      return sz_err(h264_slice_result, SZ_H264_INVALID_SYNTAX);
-  }
+    SZ_CHECK(sz_is_err(ref_pic_list_mvc_modification(&br, &slice_hdr)), h264_slice_result, SZ_H264_INVALID_SYNTAX);
   else
-  {
-    if(ref_pic_list_modification(&br, &slice_hdr) != SZ_H264_OK)
-      return sz_err(h264_slice_result, SZ_H264_INVALID_SYNTAX);
-  }
+    SZ_CHECK(sz_is_err(ref_pic_list_modification(&br, &slice_hdr)), h264_slice_result, SZ_H264_INVALID_SYNTAX);
 
   if((pps->weighted_pred_flag && (slice_type == H264_SLICE_P || slice_type == H264_SLICE_SP))
       || (pps->weighted_bipred_idc == 1 && slice_type == H264_SLICE_B))
   {
-    const h264_result result = pred_weight_table(&br, sps, &slice_hdr);
-    if(unlikely(result != SZ_H264_OK))
-      return sz_err(h264_slice_result, result);
+    const h264_void_result result = pred_weight_table(&br, sps, &slice_hdr);
+    SZ_CHECK(sz_is_err(result), h264_slice_result, sz_error(result));
   }
 
   if(nal_ref_idc != 0)
   {
-    h264_result result = dec_ref_pic_marking(&br, idr_pic_flag, sps, &slice_hdr);
-    if(result != SZ_H264_OK)
-      return sz_err(h264_slice_result, result);
+    const h264_void_result result = dec_ref_pic_marking(&br, idr_pic_flag, sps, &slice_hdr);
+    SZ_CHECK(sz_is_err(result), h264_slice_result, sz_error(result));
   }
 
   if(pps->entropy_coding_mode_flag && slice_type != H264_SLICE_I && slice_type != H264_SLICE_SI)
-  {
-    if((slice_hdr.cabac_init_idc = ue_s()) > 2)
-      return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
-  }
+    SZ_CHECK((slice_hdr.cabac_init_idc = ue_s()) > 2, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   slice_hdr.slice_qp_delta = se_s();
   const i64 slice_qp_y     = 26 + pps->pic_init_qp_minus26 + (i64)slice_hdr.slice_qp_delta;
 
-
-  if(unlikely(slice_qp_y < -sps->qp_bd_offset_y || slice_qp_y > 51))
-    return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(slice_qp_y < -sps->qp_bd_offset_y || slice_qp_y > 51, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   if(slice_type == H264_SLICE_SP || slice_type == H264_SLICE_SI)
   {
@@ -1680,23 +1653,21 @@ sz_no_discard h264_slice_result h264_parse_slice(sz_span data,
     slice_hdr.slice_qs_delta = se_s();
     const i64 qs_y           = 26 + pps->pic_init_qs_minus26 + slice_hdr.slice_qs_delta;
 
-    if(unlikely(qs_y < 0 || qs_y > 51))
-      return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+    SZ_CHECK(qs_y < 0 || qs_y > 51, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
   }
 
   if(pps->deblocking_filter_control_present_flag)
   {
-    if(unlikely((slice_hdr.disable_deblocking_filter_idc = ue_s()) > 2))
-      return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+    SZ_CHECK((slice_hdr.disable_deblocking_filter_idc = ue_s()) > 2, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
     if(slice_hdr.disable_deblocking_filter_idc != 1)
     {
       slice_hdr.slice_alpha_c0_offset_div2 = se_s();
       slice_hdr.slice_beta_offset_div2     = se_s();
 
-      if(unlikely(slice_hdr.slice_alpha_c0_offset_div2 < -6 || slice_hdr.slice_alpha_c0_offset_div2 > 6
-                  || slice_hdr.slice_beta_offset_div2 < -6 || slice_hdr.slice_beta_offset_div2 > 6))
-        return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+      SZ_CHECK(slice_hdr.slice_alpha_c0_offset_div2 < -6 || slice_hdr.slice_alpha_c0_offset_div2 > 6
+                   || slice_hdr.slice_beta_offset_div2 < -6 || slice_hdr.slice_beta_offset_div2 > 6,
+          h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
     }
   }
 
@@ -1707,8 +1678,7 @@ sz_no_discard h264_slice_result h264_parse_slice(sz_span data,
      *  is unreachable since I  have r.data.num_slice_groups_minus1 != 0 check in pps parsing
      */
 
-  if(br.err)
-    return sz_err(h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(br.err, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
 #undef ue_s
 #undef se_s
@@ -1762,68 +1732,70 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
   switch(nal_pkt_type)
   {
     case NAL_TYPE_SINGLE:
-
-      if(nal_unit_type == H264_NAL_SPS)
+      switch(nal_unit_type)
       {
-        h264_sps_result sps = h264_parse_sps(sz_span_subspan(payload, 1, payload.len - 1));
-        if(sz_is_err(sps))
-        {
-          fprintf(stderr, "failed to parse sps error = %s\n", h264_result_str(sps.error));
-          return sps.error;
-        }
-        decoder->sps[sps.data.seq_parameter_set_id] = sps.data;
-        h264_sps_dump(&sps.data);
+        case H264_NAL_SPS:
+          /* Configure sequence decoding */
+          h264_sps_result sps = h264_parse_sps(sz_span_subspan(payload, 1, payload.len - 1));
 
-        printf("[SPS STORE] id=%u, max_num_ref_frames=%u\n", sps.data.seq_parameter_set_id,
-            decoder->sps[sps.data.seq_parameter_set_id].max_num_ref_frames);
+          if(unlikely(sz_is_err(sps)))
+            return sps.error;
+
+          h264_sps_dump(&sps.data);
+          decoder->sps[sps.data.seq_parameter_set_id] = sps.data;
+
+          break;
+
+        case H264_NAL_PPS:
+          /* Configure picture decoding */
+          sz_span pps_payload = sz_span_subspan(payload, 1, payload.len - 1);
+          if(unlikely(sz_span_is_null(pps_payload)))
+            return SZ_H264_MEMORY_ERROR;
+
+          h264_pps_result pps = h264_parse_pps(pps_payload, decoder->sps);
+
+          if(unlikely(sz_is_err(pps)))
+            return pps.error;
+
+          h264_pps_dump(&pps.data);
+          decoder->pps[pps.data.pic_parameter_set_id] = pps.data;
+
+          break;
+
+        case H264_NAL_SLICE:
+        case H264_NAL_IDR:
+          /* Carry compressed picture information */
+          /*
+                [nal_header] [slice_header] [slice data]
+                VkBuffer contents:
+                [00 00 00 01] [nal_header] [slice_header] [slice_data]
+            */
+          h264_slice_result slice = h264_parse_slice_header(
+              sz_span_subspan(payload, 1, payload.len - 1), decoder->sps, decoder->pps, nal_unit_type, nal_ref_idc);
+
+          if(unlikely(sz_is_err(slice)))
+            return slice.error;
+
+          h264_slice_header_dump(&slice.data);
+
+          const struct h264_picture_parameter_set* const  curr_pps = &decoder->pps[slice.data.pic_parameter_set_id];
+          const struct h264_sequence_parameter_set* const curr_sps = &decoder->sps[curr_pps->seq_parameter_set_id];
+
+          /* Annex A.2 — Profile constraints */
+          const h264_void_result result = h264_validate_profile(curr_sps, curr_pps, &slice.data, nal_unit_type);
+
+          if(unlikely(sz_is_err(result)))
+            return result.error;
+
+          /* [00 00 00 01] [nal_header] [slice_header] [slice_data] */
+          handle_nal_single(payload, frame);
+
+          break;
+
+        default:
+          break;
       }
 
-      if(nal_unit_type == H264_NAL_PPS)
-      {
-        sz_span pps_payload = sz_span_subspan(payload, 1, payload.len - 1);
-        if(unlikely(sz_span_is_null(pps_payload)))
-          return SZ_H264_MEMORY_ERROR;
-
-        h264_pps_result pps = h264_parse_pps(pps_payload, decoder->sps);
-
-        if(unlikely(sz_is_err(pps)))
-        {
-          fprintf(stderr, "failed to parse pps error = %s\n", h264_result_str(pps.error));
-          return pps.error;
-        }
-
-        h264_pps_dump(&pps.data);
-        decoder->pps[pps.data.pic_parameter_set_id] = pps.data;
-      }
-
-      if(nal_unit_type == H264_NAL_SLICE || nal_unit_type == H264_NAL_IDR)
-      {
-        h264_slice_result slice = h264_parse_slice(
-            sz_span_subspan(payload, 1, payload.len - 1), decoder->sps, decoder->pps, nal_unit_type, nal_ref_idc);
-
-        if(unlikely(sz_is_err(slice)))
-        {
-          fprintf(stderr, "failed to parse IDR slice error: %s\n", h264_result_str(slice.error));
-          return slice.error;
-        }
-
-        h264_slice_header_dump(&slice.data);
-
-        const struct h264_picture_parameter_set* const  pps = &decoder->pps[slice.data.pic_parameter_set_id];
-        const struct h264_sequence_parameter_set* const sps = &decoder->sps[pps->seq_parameter_set_id];
-
-        /* Annex A.2 — Profile constraints */
-        const h264_result result = h264_validate_profile(sps, pps, &slice.data, nal_unit_type);
-
-        if(unlikely(result != SZ_H264_OK))
-        {
-          /* temp */
-          fprintf(stderr, "h264_validate_profile() failed %s\n", h264_result_str(result));
-          return result;
-        }
-      }
-
-      handle_nal_single(payload, frame);
       break;
 
     // Aggregation Packets
@@ -1839,5 +1811,6 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
     case NAL_UNDEFINED:
       return SZ_H264_INTERNAL_ERROR;
   }
+
   return SZ_H264_OK;
 }
