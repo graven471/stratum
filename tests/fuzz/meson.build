@@ -39,6 +39,10 @@ fuzz_targets = {
     'fuzz_h264_pps.c',
     '../../source/h264/h264.c',
   ],
+  'h264_slice_hdr': [
+    'fuzz_h264_slice_hdr.c',
+    '../../source/h264/h264.c',
+  ],
   'arena': ['fuzz_arena.c', '../../source/sz/arena.h'],
   'vector': ['fuzz_vector.c', '../../source/sz/sz_vector.h'],
   'reader': ['fuzz_reader.c', '../../source/sz/sz_byte_reader.h'],

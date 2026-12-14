@@ -32,6 +32,8 @@ static usize pick_size(u8 sel, usize cap)
   return big[sel & 7]; /* near-capacity and overflow bait */
 }
 
+int LLVMFuzzerTestOneInput(const u8* data, usize size);
+
 int LLVMFuzzerTestOneInput(const u8* data, usize size)
 {
   if(size < 1)

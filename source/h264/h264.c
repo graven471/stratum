@@ -1306,43 +1306,61 @@ static inline h264_void_result ref_pic_list_modification(bitreader* br, struct h
   if(slice_hdr->slice_type % 5 != 2 && slice_hdr->slice_type % 5 != 4)
   {
     slice_hdr->ref_pic_list_modification_flag_l0 = u_s(1);
+    SZ_CHECK(br->err, h264_void_result, SZ_H264_ERR_TRUNCATED);
+
     if(slice_hdr->ref_pic_list_modification_flag_l0)
     {
-      while((slice_hdr->modification_of_pic_nums_idc = ue_s()) != 3)
+      for(u32 n = 0;; n++)
       {
-        /* just advancing the cursor I do not need this for vulkan video
-         (notes): refer to ref_pic_list_mvc_modification in Annex G when I need this
-        */
+        slice_hdr->modification_of_pic_nums_idc = ue_s();
+        SZ_CHECK(br->err, h264_void_result, SZ_H264_ERR_TRUNCATED);
+
+        if(slice_hdr->modification_of_pic_nums_idc == 3)
+          break;
+
+        /* each entry is one more ref index; the spec caps it at 32 */
+        SZ_CHECK(n >= 32, h264_void_result, SZ_H264_INVALID_SYNTAX);
+
         switch(slice_hdr->modification_of_pic_nums_idc)
         {
           case 0:
           case 1:
           case 2:
-            /* (todo): store abs_diff_view_idx_minus1 if we support MVC in future */
             (void)ue_s();
+            SZ_CHECK(br->err, h264_void_result, SZ_H264_ERR_TRUNCATED);
             break;
 
           default:
             return sz_err(h264_void_result, SZ_H264_INVALID_SYNTAX);
         }
-      } /* <- while loop */
-    } /* <- if (ref_pic_list_modification_flag_l0) */
-  } /* <- if slice_type... */
+      }
+    }
+  }
 
   if(slice_hdr->slice_type % 5 == 1)
   {
     slice_hdr->ref_pic_list_modification_flag_l1 = u_s(1);
+    SZ_CHECK(br->err, h264_void_result, SZ_H264_ERR_TRUNCATED);
 
     if(slice_hdr->ref_pic_list_modification_flag_l1)
     {
-      while((slice_hdr->modification_of_pic_nums_idc = ue_s()) != 3)
+      for(u32 n = 0;; n++)
       {
+        slice_hdr->modification_of_pic_nums_idc = ue_s();
+        SZ_CHECK(br->err, h264_void_result, SZ_H264_ERR_TRUNCATED);
+
+        if(slice_hdr->modification_of_pic_nums_idc == 3)
+          break;
+
+        SZ_CHECK(n >= 32, h264_void_result, SZ_H264_INVALID_SYNTAX);
+
         switch(slice_hdr->modification_of_pic_nums_idc)
         {
           case 0:
           case 1:
           case 2:
             (void)ue_s();
+            SZ_CHECK(br->err, h264_void_result, SZ_H264_ERR_TRUNCATED);
             break;
 
           default:
@@ -1513,6 +1531,8 @@ sz_no_discard static inline h264_void_result dec_ref_pic_marking(bitreader* br,
 
       while((op = ue_s()) != 0)
       {
+        /* (todo): do not use lucky number */
+        SZ_CHECK(op > 6, h264_void_result, SZ_H264_INVALID_SYNTAX);
         SZ_CHECK(pic_marking->mmco_count >= H264_MAX_MMCO_COUNT, h264_void_result, SZ_H264_ERR_OUT_OF_RANGE);
 
         h264_mmco* const mmco = &pic_marking->mmco[pic_marking->mmco_count];
@@ -1572,12 +1592,19 @@ sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
   const u8 idr_pic_flag = nal_unit_type == 5;
 
   struct h264_slice_header slice_hdr = {};
-  slice_hdr.first_mb_in_slice        = ue_s();
-  slice_hdr.slice_type               = ue_s();
-  slice_hdr.pic_parameter_set_id     = ue_s();
+  /*
+   * (todo):
+   * If separate_colour_plane_flag is equal to 0, the value of first_mb_in_slice shall not be less than the value of
+   first_mb_in_slice for any other slice of the current picture that precedes the current slice in decoding order.
 
-  SZ_CHECK(slice_hdr.pic_parameter_set_id > 255, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
-  SZ_CHECK(slice_hdr.slice_type > 9, h264_slice_result, SZ_H264_INTERNAL_ERROR);
+   – Otherwise (separate_colour_plane_flag is equal to 1), the value of first_mb_in_slice shall not be less than the value of first_mb_in_slice for any other slice of the current picture that precedes the current slice in decoding order and has the same value of colour_plane_id.
+   */
+  slice_hdr.first_mb_in_slice    = ue_s();
+  slice_hdr.slice_type           = ue_s();
+  slice_hdr.pic_parameter_set_id = ue_s();
+
+  SZ_CHECK(slice_hdr.pic_parameter_set_id >= H264_MAX_PPS_COUNT, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(slice_hdr.slice_type > 9, h264_slice_result, SZ_H264_INVALID_SYNTAX);
 
   const struct h264_picture_parameter_set*  pps = &pps_table[slice_hdr.pic_parameter_set_id];
   const struct h264_sequence_parameter_set* sps = &sps_table[pps->seq_parameter_set_id];
@@ -1591,6 +1618,8 @@ sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
     SZ_CHECK((slice_hdr.color_plane_id = u_s(2)) > 2, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   slice_hdr.frame_num = u_s(sps->log2_max_frame_num_minus4 + 4);
+
+  SZ_CHECK(idr_pic_flag && slice_hdr.frame_num != 0, h264_slice_result, SZ_H264_INVALID_SYNTAX);
 
   if(!sps->frame_mbs_only_flag)
   {
@@ -1612,8 +1641,7 @@ sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
   {
     slice_hdr.pic_order_cnt_lsb = u_s(sps->log2_max_pic_order_cnt_lsb_minus4 + 4);
 
-    SZ_CHECK(slice_hdr.pic_order_cnt_lsb < 0 || slice_hdr.pic_order_cnt_lsb > (sps->max_pic_order_cnt_lsb - 1),
-        h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
+    SZ_CHECK(slice_hdr.pic_order_cnt_lsb >= sps->max_pic_order_cnt_lsb, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
     if(pps->bottom_field_pic_order_in_frame_present_flag && !slice_hdr.field_pic_flag)
     {
@@ -1659,10 +1687,13 @@ sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
       if(slice_type == H264_SLICE_B)
         slice_hdr.num_ref_idx_l1_active_minus1 = ue_s();
     }
-  }
 
-  SZ_CHECK(slice_hdr.num_ref_idx_l0_active_minus1 > 31 || slice_hdr.num_ref_idx_l1_active_minus1 > 31,
-      h264_slice_result, SZ_H264_INVALID_SYNTAX);
+    const u32 max_idx = slice_hdr.field_pic_flag ? 31 : 15;
+
+    SZ_CHECK(slice_hdr.num_ref_idx_l0_active_minus1 > max_idx
+                 || (slice_type == H264_SLICE_B && slice_hdr.num_ref_idx_l1_active_minus1 > max_idx),
+        h264_slice_result, SZ_H264_INVALID_SYNTAX);
+  }
 
   if(nal_unit_type == 20 || nal_unit_type == 21)
     SZ_CHECK(sz_is_err(ref_pic_list_mvc_modification(&br, &slice_hdr)), h264_slice_result, SZ_H264_INVALID_SYNTAX);
@@ -1696,7 +1727,7 @@ sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
       slice_hdr.sp_for_switch_flag = u_s(1);
 
     slice_hdr.slice_qs_delta = se_s();
-    const i64 qs_y           = 26 + pps->pic_init_qs_minus26 + slice_hdr.slice_qs_delta;
+    const i64 qs_y           = (i64)26 + pps->pic_init_qs_minus26 + slice_hdr.slice_qs_delta;
 
     SZ_CHECK(qs_y < 0 || qs_y > 51, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
   }

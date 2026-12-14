@@ -26,6 +26,8 @@ static inline u32 xorshift32(u32 s)
 
 static const usize bursts[] = {1, 1, 2, 3, 15, 16, 17, 63, 64, 65, 255, 1000};
 
+int LLVMFuzzerTestOneInput(const u8* data, usize size);
+
 int LLVMFuzzerTestOneInput(const u8* data, usize size)
 {
   if(size < 1)

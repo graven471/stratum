@@ -8,6 +8,8 @@
 
 #include <stdlib.h>
 
+int LLVMFuzzerTestOneInput(const u8* data, usize size);
+
 int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size)
 {
   static const uint8_t sps_data[] = {0x42, 0x00, 0x1e, 0xf4, 0xf2};

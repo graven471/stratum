@@ -62,6 +62,8 @@ static usize pick_n(u8 sel, usize pos, usize len)
       FUZZ_CHECK(sz_is_err(r));                                                                                        \
   } while(0)
 
+int LLVMFuzzerTestOneInput(const u8* data, usize size);
+
 int LLVMFuzzerTestOneInput(const u8* data, usize size)
 {
   if(size < 1)
