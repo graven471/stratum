@@ -10,6 +10,16 @@
 
 #define RTP_PT_H264 96
 
+enum
+{
+  /* 7.4.2.1.1 The value of seq_parameter_set_id shall be in the range of 0 to 31, inclusive. */
+  H264_MAX_SPS_COUNT = 32,
+  /* 7.4.2.2 The value of seq_parameter_set_id shall be in the range of 0 to 255, inclusive. */
+  H264_MAX_PPS_COUNT = 256,
+  H264_MAX_MB_WIDTH  = 1055,
+  H264_MAX_MB_HEIGHT = 1055,
+};
+
 typedef struct
 {
   u32             timestamp;
@@ -17,7 +27,7 @@ typedef struct
 } h264_frame_t;
 
 /* ITU-T H.264, Table A-1 — Level limits */
-static const u32 max_dpb_mbs_table[256] = {
+static constexpr u32 max_dpb_mbs_table[256] = {
     [9]  = 396, /* Level 1b */
     [10] = 396, /* Level 1   */
     [11] = 900, /* Level 1.1 */
@@ -39,6 +49,15 @@ static const u32 max_dpb_mbs_table[256] = {
     [61] = 696320,
     [62] = 696320,
 };
+
+/* ITU-T H.264, Annex A, Table A-1 */
+static constexpr u32 max_fs_table[63] = {/*  0– 9 */ 0, 0, 0, 0, 0, 0, 0, 0, 0, 99,
+    /* 10–19 */ 99, 396, 396, 396, 0, 0, 0, 0, 0, 0,
+    /* 20–29 */ 396, 792, 1620, 0, 0, 0, 0, 0, 0, 0,
+    /* 30–39 */ 1620, 3600, 5120, 0, 0, 0, 0, 0, 0, 0,
+    /* 40–49 */ 8192, 8192, 8704, 0, 0, 0, 0, 0, 0, 0,
+    /* 50–59 */ 22080, 36864, 36864, 0, 0, 0, 0, 0, 0, 0,
+    /* 60–62 */ 139264, 139264, 139264};
 
 typedef enum h264_profile : u8
 {
@@ -126,7 +145,7 @@ struct h264_sequence_parameter_set
   u8   vui_parameters_present_flag;           /* u(1) */
   bool vui_present;
   /* Derived variables (not encoded in the bitstream) */
-  u8              max_dbp_frames;
+  u8              max_dpb_frames;
   i32             qp_bd_offset_y;
   i32             qp_bd_offset_c;
   u32             max_pic_order_cnt_lsb;
@@ -261,8 +280,8 @@ enum h264_slice_type
 
 struct h264_decoder
 {
-  struct h264_sequence_parameter_set sps[32];
-  struct h264_picture_parameter_set  pps[256];
+  struct h264_sequence_parameter_set sps[H264_MAX_SPS_COUNT];
+  struct h264_picture_parameter_set  pps[H264_MAX_PPS_COUNT];
 
   // other decoder stuffs
 };

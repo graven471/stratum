@@ -308,19 +308,32 @@ static __always_inline bool scaling_list(bitreader* br, u8* scaling_list, unsign
   return use_default_scaling_matrix_flag;
 }
 
-static inline struct h264_hrd_parameters h264_hrd_parameters(bitreader* br)
+sz_define_result(h264_hrd_parameters_result, struct h264_hrd_parameters, h264_result);
+static inline h264_hrd_parameters_result h264_hrd_parameters(bitreader* br)
 {
-  struct h264_hrd_parameters out = {0};
+  struct h264_hrd_parameters out = {};
   out.cpb_cnt_minus1             = read_ue_s(br);
-  assert(out.cpb_cnt_minus1 < 31);
+  SZ_CHECK(out.cpb_cnt_minus1 > 31, h264_hrd_parameters_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   skip_bits(br, 8);  // // bit_rate_scale u(4) + cpb_size_scale u(4)
 
+  /* (todo): When the bit_rate_value_minus1[ SchedSelIdx ] syntax element is not present, the value of                      BitRate[ SchedSelIdx ] shall be inferred as follows:
+   Read Annex E E.2.2 HRD parameters semantics
+  */
   for(u32 sched_sel_idx = 0; sched_sel_idx <= out.cpb_cnt_minus1; sched_sel_idx++)
   {
     out.bit_rate_value_minus1[sched_sel_idx] = read_ue_s(br);
     out.cpb_size_value_minus1[sched_sel_idx] = read_ue_s(br);
-    out.cbr_flag[sched_sel_idx]              = read_u(br, 1);
+
+    SZ_CHECK(out.bit_rate_value_minus1[sched_sel_idx] > UINT32_MAX - 1 || out.cpb_size_value_minus1[sched_sel_idx] > UINT32_MAX - 1,
+        h264_hrd_parameters_result, SZ_H264_ERR_OUT_OF_RANGE);
+
+    if(likely(sched_sel_idx > 0))
+      SZ_CHECK(out.bit_rate_value_minus1[sched_sel_idx] <= out.bit_rate_value_minus1[sched_sel_idx - 1]
+                   || out.cpb_size_value_minus1[sched_sel_idx] <= out.cpb_size_value_minus1[sched_sel_idx - 1],
+          h264_hrd_parameters_result, SZ_H264_ERR_OUT_OF_RANGE);
+
+    out.cbr_flag[sched_sel_idx] = read_u(br, 1);
   }
 
   out.initial_cpb_removal_delay_length_minus1 = read_u(br, 5);
@@ -328,12 +341,13 @@ static inline struct h264_hrd_parameters h264_hrd_parameters(bitreader* br)
   out.dpb_output_delay_length_minus1          = read_u(br, 5);
   out.time_offset_length                      = read_u(br, 5);
 
-  return out;
+  return sz_ok(h264_hrd_parameters_result, out);
 }
 
-static inline struct h264_vui h264_vui_parameters(bitreader* br)
+sz_define_result(h264_vui_result, struct h264_vui, h264_result);
+static inline h264_vui_result h264_vui_parameters(bitreader* br)
 {
-  struct h264_vui vui = {0};
+  struct h264_vui vui = {};
 
   if(read_u(br, 1))
   {
@@ -386,10 +400,16 @@ static inline struct h264_vui h264_vui_parameters(bitreader* br)
   u8 vcl_hrd_parameters_present_flag = read_u(br, 1);
 
   if(nal_hrd_parameters_present_flag)
-    (void)h264_hrd_parameters(br);
+  {
+    const h264_hrd_parameters_result result = h264_hrd_parameters(br);
+    SZ_CHECK(sz_is_err(result), h264_vui_result, result.error);
+  }
 
   if(vcl_hrd_parameters_present_flag)
-    (void)h264_hrd_parameters(br);
+  {
+    const h264_hrd_parameters_result result = h264_hrd_parameters(br);
+    SZ_CHECK(sz_is_err(result), h264_vui_result, result.error);
+  }
 
   if(nal_hrd_parameters_present_flag || vcl_hrd_parameters_present_flag)
     skip_bits(br, 1);  // low_delay_hrd_flag
@@ -406,7 +426,7 @@ static inline struct h264_vui h264_vui_parameters(bitreader* br)
     read_ue_s(br);     // max_num_reorder_frames
     read_ue_s(br);     // max_dec_frame_buffering
   }
-  return vui;
+  return sz_ok(h264_vui_result, vui);
 }
 
 // returns zero when failed otherwise returns number of bytes copied into dst
@@ -478,7 +498,7 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
   sps.level_idc            = u_s(8);
   sps.seq_parameter_set_id = ue_s();
 
-  SZ_CHECK(sps.seq_parameter_set_id > 31, h264_sps_result, SZ_H264_INVALID_SYNTAX);
+  SZ_CHECK(sps.seq_parameter_set_id >= H264_MAX_SPS_COUNT, h264_sps_result, SZ_H264_INVALID_SYNTAX);
 
   switch(sps.profile_idc)
   {
@@ -578,6 +598,8 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
   sps.pic_height_in_map_units_minus1       = ue_s();
   sps.frame_mbs_only_flag                  = u_s(1);
 
+  SZ_CHECK(sps.pic_width_in_mbs_minus1 >= H264_MAX_MB_WIDTH, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(sps.pic_height_in_map_units_minus1 >= H264_MAX_MB_HEIGHT, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   if(!sps.frame_mbs_only_flag)
     sps.mb_adaptive_frame_field_flag = u_s(1);
@@ -600,7 +622,9 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
 
   if(sps.vui_parameters_present_flag)
   {
-    sps.vui         = h264_vui_parameters(&bit_reader);
+    const h264_vui_result result = h264_vui_parameters(&bit_reader);
+    SZ_CHECK(sz_is_err(result), h264_sps_result, result.error);
+    sps.vui         = result.data;
     sps.vui_present = true;
   }
 
@@ -616,13 +640,28 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
                              && (sps.profile_idc == H264_PROFILE_BASELINE || sps.profile_idc == H264_PROFILE_MAIN
                                  || sps.profile_idc == H264_PROFILE_EXTENDED);
 
+  /* validate before indexing either table */
+  const u32 level_idx = b_is_level_1b ? 9 : sps.level_idc;
+  SZ_CHECK(level_idx >= sz_array_size(max_fs_table), h264_sps_result, SZ_H264_INVALID_SYNTAX);
+
+  const u32 max_fs      = max_fs_table[level_idx];
+  const u32 max_dpb_mbs = max_dpb_mbs_table[level_idx];
+  SZ_CHECK(max_fs == 0 || max_dpb_mbs == 0, h264_sps_result, SZ_H264_INVALID_SYNTAX);
+
   const u32 pic_width_in_mbs        = sps.pic_width_in_mbs_minus1 + 1;
   const u32 pic_height_in_map_units = sps.pic_height_in_map_units_minus1 + 1;
-  const u32 frame_height_in_mbps    = (2 - sps.frame_mbs_only_flag) * pic_height_in_map_units;
-  const u32 max_dpb_mbs             = max_dpb_mbs_table[b_is_level_1b ? 9 : sps.level_idc];
-  sps.max_dbp_frames                = sz_min(max_dpb_mbs / (pic_width_in_mbs * frame_height_in_mbps), (u32)16);
+  const u32 frame_height_in_mbs     = (2 - sps.frame_mbs_only_flag) * pic_height_in_map_units;
+  const u32 pic_size_in_mbs         = pic_width_in_mbs * frame_height_in_mbs;
 
-  SZ_CHECK(sps.max_num_ref_frames > sps.max_dbp_frames, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
+  /* Annex A: picture dimension constraints */
+  /* do arithmetic in u64 to avoid overflow thank you libfuzzer :p */
+  SZ_CHECK((u64)pic_width_in_mbs * pic_width_in_mbs > 8u * max_fs, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK((u64)frame_height_in_mbs * frame_height_in_mbs > 8u * max_fs, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
+  SZ_CHECK(pic_size_in_mbs > max_fs, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
+
+  /* Annex A: DPB constraints */
+  sps.max_dpb_frames = sz_min(max_dpb_mbs / pic_size_in_mbs, 16u);
+  SZ_CHECK(sps.max_num_ref_frames > sps.max_dpb_frames, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
 
 #undef ue_s
 #undef se_s

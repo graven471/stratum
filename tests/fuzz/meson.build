@@ -5,6 +5,8 @@ if cc.get_id() != 'clang'
 endif
 
 fuzz_c_args = [
+  '-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION=1',
+  '-march=native',
   '-fsanitize=fuzzer-no-link,address,undefined,unsigned-integer-overflow',
   '-fno-sanitize-recover=all',
   '-fno-omit-frame-pointer',
@@ -21,10 +23,10 @@ fuzz_targets = {
     'fuzz_rtp.c',
     '../../source/rtp/parser.c',
   ],
-  # 'h264': [
-  #   'fuzz_h264.c',
-  #   '../../source/h264/h264.c',
-  # ],
+  'h264_sps': [
+    'fuzz_h264_sps.c',
+    '../../source/h264/h264.c',
+  ],
 }
 
 foreach name, sources : fuzz_targets

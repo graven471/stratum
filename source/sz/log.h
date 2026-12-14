@@ -61,7 +61,7 @@ extern "C" {
 }
 #endif
 
-#ifdef DEBUG_BUILD
+#if defined(DEBUG_BUILD) && !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
 
 #define SZ_DEBUG_LOG(fmt, ...)                                                                                         \
   do                                                                                                                   \

@@ -26,3 +26,5 @@ __attribute__((always_inline, const)) inline bool is_power_of_two(int n)
   })
 
 #define sz_clamp(x, lo, hi) sz_min(sz_max((x), (lo)), (hi))
+
+#define sz_array_size(arr) (sizeof(arr) / sizeof((arr)[0]))
