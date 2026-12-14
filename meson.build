@@ -41,7 +41,7 @@ threads = dependency('threads')
 # Sources.
 c_sources = files(
   'source/dpdk/dpdk.c',
-  'source/gpu/vk_init.c',
+  'source/gpu/lumen.c',
   'source/gpu/volk_impl.c',
   'source/h264/h264.c',
   'source/io_uring/ring_init.c',
