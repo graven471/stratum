@@ -40,7 +40,6 @@ threads = dependency('threads')
 
 # Sources.
 c_sources = files(
-  'source/allocator/slab.c',
   'source/dpdk/dpdk.c',
   'source/gpu/vk_init.c',
   'source/gpu/volk_impl.c',
