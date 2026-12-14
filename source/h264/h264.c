@@ -1531,7 +1531,6 @@ sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
   slice_hdr.pic_parameter_set_id     = ue_s();
 
   SZ_CHECK(slice_hdr.pic_parameter_set_id > 255, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
-
   SZ_CHECK(slice_hdr.slice_type > 9, h264_slice_result, SZ_H264_INTERNAL_ERROR);
 
   const struct h264_picture_parameter_set*  pps = &pps_table[slice_hdr.pic_parameter_set_id];
@@ -1712,7 +1711,7 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
   switch(nal_unit_type)
   {
     case 5:
-      if(nal_ref_idc == 0)
+      if(unlikely(nal_ref_idc == 0))
         return SZ_H264_INVALID_SYNTAX;
       break;
 
@@ -1721,7 +1720,7 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
     case 10:
     case 11:
     case 12:
-      if(nal_ref_idc != 0)
+      if(unlikely(nal_ref_idc != 0))
         return SZ_H264_INVALID_SYNTAX;
       break;
 

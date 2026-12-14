@@ -48,7 +48,11 @@ static inline int sz_arena_init(const struct sz_arena_config* cfg, struct sz_are
   {
     int retval = madvise(storage, cfg->capacity, MADV_POPULATE_WRITE);
     if(retval != 0)
-      return -errno;
+    {
+      const int err = errno;
+      munmap(storage, cfg->capacity);
+      return -err;
+    }
   }
 
   out->storage  = (u8*)storage;

@@ -44,7 +44,7 @@
 #include "sz/common.h"
 #include "sz/span.h"
 #include "sz/sz_types.h"
-#include "vk/vk_init.h"
+#include "gpu/vk_init.h"
 
 typedef struct
 {

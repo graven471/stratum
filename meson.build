@@ -42,6 +42,8 @@ threads = dependency('threads')
 c_sources = files(
   'source/allocator/slab.c',
   'source/dpdk/dpdk.c',
+  'source/gpu/vk_init.c',
+  'source/gpu/volk_impl.c',
   'source/h264/h264.c',
   'source/io_uring/ring_init.c',
   'source/io_uring/ring_ops.c',
@@ -50,8 +52,6 @@ c_sources = files(
   'source/sz/freelist.c',
   'source/sz/list.c',
   'source/sz/ring.c',
-  'source/vk/vk_init.c',
-  'source/vk/volk_impl.c',
 )
 
 inc = include_directories('source/')
