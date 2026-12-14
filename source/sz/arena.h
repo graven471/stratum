@@ -63,19 +63,21 @@ static inline int sz_arena_init(const struct sz_arena_config* cfg, struct sz_are
 }
 
 // todo: sz_arena_set_alignment
-
-static inline u8* sz_arena_alloc_aligned(struct sz_arena* self, usize n, usize alignment)
+[[_Clang::__no_sanitize__("unsigned-integer-overflow")]] static inline u8* sz_arena_alloc_aligned(struct sz_arena* self, usize n, usize alignment)
 {
   assert((alignment & (alignment - 1)) == 0);
   if(unlikely(n > self->capacity))
     return nullptr;
-  // assume storage = 0x1000 and offset = 8 i.e. we allocated first 8-bytes already
-  // then address = 0x1000 + 8 = 0x1008
-  const uptr address = (uptr)(self->storage + self->offset);
-  // how may bytes to skip to find suitable starting address
+
+  const uptr address        = (uptr)(self->storage + self->offset);
   const uptr padding        = (-address) & (alignment - 1);
   const uptr aligned_offset = self->offset + padding;
-  self->offset              = aligned_offset + n;
+
+  /* thank you libfuzzer :p */
+  if(unlikely(aligned_offset + n > self->capacity))
+    return nullptr;
+
+  self->offset = aligned_offset + n;
   return (u8*)(self->storage + aligned_offset);
 }
 
