@@ -41,6 +41,7 @@ fuzz_targets = {
   ],
   'arena': ['fuzz_arena.c', '../../source/sz/arena.h'],
   'vector': ['fuzz_vector.c', '../../source/sz/sz_vector.h'],
+  'reader': ['fuzz_reader.c', '../../source/sz/sz_byte_reader.h'],
 }
 
 foreach name, sources : fuzz_targets
