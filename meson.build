@@ -58,6 +58,8 @@ inc = include_directories('source/')
 dpdk = dependency('libdpdk')
 vulkan = dependency('vulkan')
 
+subdir('tests')
+
 executable(
   'packet-processor',
   c_sources,

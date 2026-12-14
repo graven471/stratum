@@ -101,6 +101,14 @@ static inline sz_reader_u8_result sz_reader_read_u8(sz_reader* self)
   return sz_ok(sz_reader_u8_result, *byte);
 }
 
+
+sz_no_discard static __always_inline u8 sz_reader_read_u8_unchecked(sz_reader* self)
+{
+  const u8* byte = sz_span_at(self->span, self->pos);
+  self->pos += 1;
+  return *byte;
+}
+
 static inline sz_reader_u16_result __sz_reader_read_u16(sz_reader* self, bool b_is_big_endian)
 {
   u16 word;
@@ -123,6 +131,18 @@ static inline sz_reader_u16_result sz_reader_read_u16_be(sz_reader* self)
   return __sz_reader_read_u16(self, true);
 }
 
+static inline u16 sz_reader_read_u16_be_unchecked(sz_reader* self)
+{
+  sz_reader_u16_result result = __sz_reader_read_u16(self, true);
+  return result.data;
+}
+
+static inline u16 sz_reader_read_u16_le_unchecked(sz_reader* self)
+{
+  sz_reader_u16_result result = __sz_reader_read_u16(self, false);
+  return result.data;
+}
+
 static inline sz_reader_u32_result __sz_reader_read_u32(sz_reader* self, bool b_is_big_endian)
 {
   u32 dword;
@@ -140,9 +160,21 @@ static inline sz_reader_u32_result sz_reader_read_u32_le(sz_reader* self)
   return __sz_reader_read_u32(self, false);
 }
 
+static inline u32 sz_reader_read_u32_le_unchecked(sz_reader* self)
+{
+  sz_reader_u32_result result = __sz_reader_read_u32(self, false);
+  return result.data;
+}
+
 static inline sz_reader_u32_result sz_reader_read_u32_be(sz_reader* self)
 {
   return __sz_reader_read_u32(self, true);
+}
+
+static inline u32 sz_reader_read_u32_be_unchecked(sz_reader* self)
+{
+  sz_reader_u32_result result = __sz_reader_read_u32(self, true);
+  return result.data;
 }
 
 static inline sz_reader_u64_result __sz_reader_read_u64(sz_reader* self, bool b_is_big_endian)
@@ -165,6 +197,18 @@ static inline sz_reader_u64_result sz_reader_read_u64_le(sz_reader* self)
 static inline sz_reader_u64_result sz_reader_read_u64_be(sz_reader* self)
 {
   return __sz_reader_read_u64(self, true);
+}
+
+static inline u64 sz_reader_read_u64_be_unchecked(sz_reader* self)
+{
+  sz_reader_u64_result result = __sz_reader_read_u64(self, true);
+  return result.data;
+}
+
+static inline u64 sz_reader_read_u64_le_unchecked(sz_reader* self)
+{
+  sz_reader_u64_result result = __sz_reader_read_u64(self, false);
+  return result.data;
 }
 
 static inline sz_reader_span_result sz_reader_peek(const sz_reader* self, const usize n)
