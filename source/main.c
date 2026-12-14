@@ -44,7 +44,7 @@
 #include "sz/common.h"
 #include "sz/span.h"
 #include "sz/sz_types.h"
-#include "gpu/vk_init.h"
+#include "gpu/lumen.h"
 
 typedef struct
 {
@@ -74,9 +74,9 @@ int main(int argc, char** argv)
   }
 
   // =================== init vulkan video ===================
-  struct vk_context* vk = vk_context_init();
+  struct lumen_context* lumen = lumen_init();
 
-  if(vk == nullptr)
+  if(lumen == nullptr)
   {
     sz_uring_destroy(uring);
     return -1;
@@ -221,7 +221,7 @@ int main(int argc, char** argv)
   }
 
   rte_mempool_free(rx_pool);
-  vk_context_destroy(vk);
+  lumen_destroy(lumen);
 
   // (todo): why i am getting seg fault when i call these function
   // rte_eth_dev_stop(config.port_id);

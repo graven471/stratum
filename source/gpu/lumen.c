@@ -1,4 +1,4 @@
-#include "vk_init.h"
+#include "lumen.h"
 
 #include <errno.h>
 #include <stdint.h>
@@ -10,6 +10,7 @@
 #include <vulkan/vk_platform.h>
 #include <vulkan/vulkan_core.h>
 
+#include "sz/common.h"
 #include "sz/log.h"
 #include "sz/sz_types.h"
 
@@ -26,17 +27,7 @@ struct gpu_candidate
   bool                       b_has_graphics_support;
 };
 
-#define MAX(a, b)                                                                                                      \
-  ({                                                                                                                   \
-    typeof(a) _a = (a);                                                                                                \
-    typeof(b) _b = (b);                                                                                                \
-    _a > _b ? _a : _b;                                                                                                 \
-  })
-
-#define ARRAY_SIZE(arr)                                                                                                \
-  (sizeof(struct { int : -!!__builtin_types_compatible_p(typeof(arr), typeof(&(arr)[0])); }) + sizeof(arr) / sizeof((arr)[0]))
-
-[[clang::internal_linkage]] [[gnu::nonnull]] static struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus, u32 gpu_count)
+static inline struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus, u32 gpu_count)
 {
   struct gpu_candidate candiates[gpu_count];
   memset(candiates, 0, sizeof(candiates));
@@ -203,7 +194,7 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_utils_callback([[maybe_unused]] VkDe
   return messenger;
 }
 
-struct vk_context* vk_context_init()
+sz_no_discard struct lumen_context* lumen_init()
 {
   VK_CHECK(volkInitialize());
 
@@ -234,7 +225,7 @@ struct vk_context* vk_context_init()
   VkInstanceCreateInfo inst_info = {
       .sType                   = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
       .pApplicationInfo        = &app_info,
-      .enabledExtensionCount   = (u32)ARRAY_SIZE(instance_extensions),
+      .enabledExtensionCount   = (u32)sz_array_size(instance_extensions),
       .ppEnabledExtensionNames = instance_extensions,
       .ppEnabledLayerNames     = nullptr,
       .enabledLayerCount       = 0,
@@ -248,7 +239,7 @@ struct vk_context* vk_context_init()
   inst_info.enabledLayerCount   = 0;
 #endif
 
-  struct vk_context* self = malloc(sizeof(struct vk_context));
+  struct lumen_context* self = malloc(sizeof(struct lumen_context));
 
   if(self == nullptr)
     LOG_FATAL("allocation failed %s", strerror(-errno));
@@ -310,7 +301,7 @@ struct vk_context* vk_context_init()
       .sType                   = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .queueCreateInfoCount    = queue_count,
       .pQueueCreateInfos       = queue_infos,
-      .enabledExtensionCount   = (u32)ARRAY_SIZE(device_extensions),
+      .enabledExtensionCount   = (u32)sz_array_size(device_extensions),
       .ppEnabledExtensionNames = device_extensions,
       .pEnabledFeatures        = &device_features,
       .pNext                   = &features13,
@@ -423,7 +414,7 @@ struct vk_context* vk_context_init()
   return self;
 }
 
-void vk_context_destroy(struct vk_context* context)
+void lumen_destroy(struct lumen_context* context)
 {
   if(context->video_session != VK_NULL_HANDLE)
   {
