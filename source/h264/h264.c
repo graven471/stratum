@@ -252,7 +252,7 @@ static __always_inline bool read_se(bitreader* br, i32* out)
   return true;
 }
 
-static inline i32 read_se_s(bitreader* br)
+static __always_inline i32 read_se_s(bitreader* br)
 {
   i32 v = 0;
   if(unlikely(br->err || !read_se(br, &v)))
@@ -317,7 +317,7 @@ static inline h264_hrd_parameters_result h264_hrd_parameters(bitreader* br)
 
   skip_bits(br, 8);  // // bit_rate_scale u(4) + cpb_size_scale u(4)
 
-  /* (todo): When the bit_rate_value_minus1[ SchedSelIdx ] syntax element is not present, the value of                      BitRate[ SchedSelIdx ] shall be inferred as follows:
+  /* (todo): When the bit_rate_value_minus1[ SchedSelIdx ] syntax element is not present, the value of BitRate[ SchedSelIdx ] shall be inferred as follows:
    Read Annex E E.2.2 HRD parameters semantics
   */
   for(u32 sched_sel_idx = 0; sched_sel_idx <= out.cpb_cnt_minus1; sched_sel_idx++)
@@ -1127,13 +1127,20 @@ static inline bool more_rbsp_data(const bitreader* br)
      - Otherwise, the return value of more_rbsp_data( ) is equal to FALSE.
      */
 
-  usize    last  = (br->size_bits >> 3) - 1;
-  unsigned zeros = __builtin_ctz((unsigned)br->data[last]);
+  if(unlikely(br->size_bits < 8 || (br->size_bits & 7) != 0))
+    return false;
 
+  const usize    last = (br->size_bits >> 3) - 1;
+  const unsigned byte = br->data[last];
+
+  if(unlikely(byte == 0))
+    return false;
+
+  unsigned zeros = __builtin_ctz(byte);
   return br->pos < br->size_bits - zeros - 1;
 }
 
-sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_sequence_parameter_set sps_table[32])
+sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_sequence_parameter_set sps_table[H264_MAX_SPS_COUNT])
 {
   struct h264_picture_parameter_set pps = {};
 
@@ -1543,8 +1550,8 @@ sz_no_discard static inline h264_void_result dec_ref_pic_marking(bitreader* br,
 }
 
 sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
-    const struct h264_sequence_parameter_set                    sps_table[32],
-    const struct h264_picture_parameter_set                     pps_table[256],
+    const struct h264_sequence_parameter_set                    sps_table[H264_MAX_SPS_COUNT],
+    const struct h264_picture_parameter_set                     pps_table[H264_MAX_PPS_COUNT],
     const u8                                                    nal_unit_type,
     const u8                                                    nal_ref_idc)
 {

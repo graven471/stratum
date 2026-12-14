@@ -35,6 +35,10 @@ fuzz_targets = {
     'fuzz_h264_sps.c',
     '../../source/h264/h264.c',
   ],
+  'h264_pps': [
+    'fuzz_h264_pps.c',
+    '../../source/h264/h264.c',
+  ],
 }
 
 foreach name, sources : fuzz_targets

@@ -349,11 +349,11 @@ sz_define_result(h264_pps_result, struct h264_picture_parameter_set, h264_result
 sz_define_result(h264_slice_result, h264_slice_header, h264_result);
 
 sz_no_discard h264_sps_result h264_parse_sps(sz_span data);
-sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_sequence_parameter_set sps_table[32]);
+sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_sequence_parameter_set sps_table[H264_MAX_SPS_COUNT]);
 
 sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
-    const struct h264_sequence_parameter_set                    sps_table[32],
-    const struct h264_picture_parameter_set                     pps_table[256],
+    const struct h264_sequence_parameter_set                    sps_table[H264_MAX_SPS_COUNT],
+    const struct h264_picture_parameter_set                     pps_table[H264_MAX_PPS_COUNT],
     const u8                                                    nal_unit_type,
     const u8                                                    nal_ref_idc);
 
