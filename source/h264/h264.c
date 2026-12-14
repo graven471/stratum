@@ -199,7 +199,7 @@ static bool read_ue_slow(bitreader* br, u32* out)
   return true;
 }
 
-static __always_inline bool read_ue(bitreader* br, u32* out)
+[[_Clang::__no_sanitize__("unsigned-shift-base")]] static __always_inline bool read_ue(bitreader* br, u32* out)
 {
   // Exp-Golomb
   // [ leading zeros ][ 1 ][ information bits ]
@@ -252,10 +252,10 @@ static __always_inline bool read_se(bitreader* br, i32* out)
   return true;
 }
 
-static inline u32 read_se_s(bitreader* br)
+static inline i32 read_se_s(bitreader* br)
 {
   i32 v = 0;
-  if(br->err || !read_se(br, &v))
+  if(unlikely(br->err || !read_se(br, &v)))
   {
     br->err = true;
     return 0;
@@ -263,7 +263,7 @@ static inline u32 read_se_s(bitreader* br)
   return v;
 }
 
-static __always_inline u32 read_u(bitreader* br, unsigned n)
+[[_Clang::__no_sanitize__("unsigned-shift-base")]] static __always_inline u32 read_u(bitreader* br, unsigned n)
 {
   if(unlikely(br->err || br->pos > br->size_bits || n > br->size_bits - br->pos))
   {

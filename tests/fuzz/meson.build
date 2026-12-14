@@ -7,15 +7,23 @@ endif
 fuzz_c_args = [
   '-DFUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION=1',
   '-march=native',
-  '-fsanitize=fuzzer-no-link,address,undefined,unsigned-integer-overflow',
+
+  '-fsanitize=fuzzer-no-link,address,undefined,integer,local-bounds',
+  '-fsanitize=unsigned-shift-base',
+  '-fsanitize-address-use-after-scope',
+  '-fsanitize-address-use-after-return=always',
   '-fno-sanitize-recover=all',
+
   '-fno-omit-frame-pointer',
+  '-fno-optimize-sibling-calls',
+
   '-O1',
   '-g',
 ]
 
 fuzz_link_args = [
-  '-fsanitize=fuzzer,address,undefined,unsigned-integer-overflow',
+  '-fsanitize=fuzzer,address,undefined,integer,local-bounds',
+  '-fsanitize=unsigned-shift-base',
 ]
 
 fuzz_targets = {
