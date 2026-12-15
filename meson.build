@@ -1,13 +1,13 @@
 project(
-  'packet-processor',
+  'stratum',
   'c',
   version: '0.1.0',
   meson_version: '>=1.3.0',
   default_options: [
     'c_std=gnu23',
     'warning_level=2',
-    'b_sanitize=address,undefined',
-    'b_lundef=false',
+    # 'b_sanitize=address,undefined',
+    # 'b_lundef=false',
     'buildtype=debugoptimized',
   ],
 )
@@ -41,6 +41,8 @@ threads = dependency('threads')
 # Sources.
 c_sources = files(
   'source/dpdk/dpdk.c',
+  'source/dpdk/nexus_device.c',
+  'source/dpdk/nexus_runtime.c',
   'source/gpu/lumen.c',
   'source/gpu/volk_impl.c',
   'source/h264/h264.c',
@@ -60,7 +62,7 @@ vulkan = dependency('vulkan')
 subdir('tests')
 
 executable(
-  'packet-processor',
+  'stratum',
   c_sources,
   include_directories: inc,
   dependencies: [threads, dpdk, vulkan],

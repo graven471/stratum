@@ -1,6 +1,10 @@
 #pragma once
 
+#include "dpdk/nexus_result.h"
+#include "sz/sz_result.h"
 #include "sz/sz_types.h"
+#include <rte_errno.h>
+#include <rte_mempool.h>
 #include <stdint.h>
 
 typedef enum : u64
@@ -34,5 +38,24 @@ struct dpdk_port_config
   struct rte_mempool* _Nonnull rx_mempool; /* (todo): investigate can we have better design */
 };
 
-[[nodiscard("eal initialization may fail"), gnu::cold]] int init_eal(int argc, char** argv);
-[[nodiscard("configuration may fail"), gnu::cold]] int      configure_port(struct dpdk_port_config* _Nonnull config);
+int init_eal(int argc, char** argv);
+int configure_port(struct dpdk_port_config* _Nonnull config);
+
+sz_define_result(nexus_mempool_result, struct rte_mempool*, nexus_result);
+
+sz_no_discard nexus_mempool_result static inline nexus_mempool_create(const char* name,
+    u32                                                                           n,
+    u32                                                                           elt_size,
+    u32                                                                           cache_size,
+    u32                                                                           priv_data_size,
+    i32                                                                           socket_id,
+    u32                                                                           flags)
+{
+  struct rte_mempool* pool =
+      rte_mempool_create(name, n, elt_size, cache_size, priv_data_size, nullptr, nullptr, nullptr, nullptr, socket_id, flags);
+
+  if(unlikely(pool != nullptr))
+    return sz_err(nexus_mempool_result, nexus_from_rte_errno());
+
+  return sz_ok(nexus_mempool_result, pool);
+}

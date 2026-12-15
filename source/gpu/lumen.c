@@ -29,8 +29,7 @@ struct gpu_candidate
 
 static inline struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus, u32 gpu_count)
 {
-  struct gpu_candidate candiates[gpu_count];
-  memset(candiates, 0, sizeof(candiates));
+  struct gpu_candidate candiates[gpu_count] = {};
 
   u32           best_score         = 0;
   u32           best_idx           = UINT32_MAX;
@@ -175,10 +174,10 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debug_utils_callback([[maybe_unused]] VkDe
     [[maybe_unused]] void*                           user_data)
 {
   printf("[VK] %s\n", callback_data->pMessage);
-  return false;
+  return VK_FALSE;
 }
 
-[[clang::internal_linkage]] static inline VkDebugUtilsMessengerEXT setup_debug_messenger(VkInstance instance)
+static inline VkDebugUtilsMessengerEXT setup_debug_messenger(VkInstance instance)
 {
   VkDebugUtilsMessengerCreateInfoEXT create_info = {
       .sType           = VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT,
@@ -265,7 +264,11 @@ sz_no_discard struct lumen_context* lumen_init()
   VK_CHECK(vkEnumeratePhysicalDevices(instance, &physical_device_count, physical_devices));
 
   struct gpu_candidate selected_gpu = select_preferred_gpu(physical_devices, physical_device_count);
+
+#ifdef DEBUG_BUILD
   printf("selected GPU = (%s)\n", selected_gpu.props.deviceName);
+#endif
+
   self->gpu = selected_gpu.device;
 
   const float queue_priorities = 1.0f;
@@ -414,7 +417,7 @@ sz_no_discard struct lumen_context* lumen_init()
   return self;
 }
 
-void lumen_destroy(struct lumen_context* context)
+void lumen_destroy(lumen_context* context)
 {
   if(context->video_session != VK_NULL_HANDLE)
   {

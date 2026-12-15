@@ -34,8 +34,11 @@
 #include <sys/mman.h>
 #include <sys/queue.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include "dpdk/dpdk.h"
+#include "dpdk/nexus_device.h"
+#include "dpdk/nexus_runtime.h"
 #include "h264/h264.h"
 #include "io_uring/ring_init.h"
 #include "rtp/parser.h"
@@ -43,6 +46,7 @@
 #include "sz/arena.h"
 #include "sz/common.h"
 #include "sz/span.h"
+#include "sz/sz_result.h"
 #include "sz/sz_types.h"
 #include "gpu/lumen.h"
 
@@ -83,30 +87,41 @@ int main(int argc, char** argv)
   }
 
   // ================== INIT DPDK ==================
-  retval = init_eal(argc, argv);
-  if(retval != 0)
-    rte_exit(EXIT_FAILURE, "Eal Initialization failed: %s\n", rte_strerror(-retval));
+  //   retval = init_eal(argc, argv);
+  //   if(retval != 0)
+  //     rte_exit(EXIT_FAILURE, "Eal Initialization failed: %s\n", rte_strerror(-retval));
+  //
+  //   // create a rx pool
+  //   struct rte_mempool* rx_pool = rte_pktmbuf_pool_create("RX_POOL", 8192, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
+  //
+  //   if(rx_pool == nullptr)
+  //     rte_exit(EXIT_FAILURE, "failed to create rx pool error: %s\n", rte_strerror(rte_errno));
+  //
+  //   struct dpdk_port_config config = {.tx_flags = TX_OFFLOAD_IPV4_CKSUM | TX_OFFLOAD_TCP_CKSUM | TX_OFFLOAD_UDP_CKSUM,
+  //       .rx_flags                               = RX_OFFLOAD_VLAN_STRIP | RX_OFFLOAD_IPV4_CKSUM,
+  //       .nb_rx_queues                           = 1,
+  //       .nb_tx_queues                           = 1,
+  //       .nb_rx_descriptors                      = 128,
+  //       .nb_tx_descriptors                      = 128,
+  //       .rx_mempool                             = rx_pool};
+  //
+  //   retval = configure_port(&config);
+  //   if(retval != 0)
+  //   {
+  //     rte_mempool_free(rx_pool);
+  //     rte_exit(EXIT_FAILURE, "Port initialization failed: %s\n", rte_strerror(-retval));
+  //   }
 
-  // create a rx pool
-  struct rte_mempool* rx_pool = rte_pktmbuf_pool_create("RX_POOL", 8192, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
-
-  if(rx_pool == nullptr)
-    rte_exit(EXIT_FAILURE, "failed to create rx pool error: %s\n", rte_strerror(rte_errno));
-
-  struct dpdk_port_config config = {.tx_flags = TX_OFFLOAD_IPV4_CKSUM | TX_OFFLOAD_TCP_CKSUM | TX_OFFLOAD_UDP_CKSUM,
-      .rx_flags                               = RX_OFFLOAD_VLAN_STRIP | RX_OFFLOAD_IPV4_CKSUM,
-      .nb_rx_queues                           = 1,
-      .nb_tx_queues                           = 1,
-      .nb_rx_descriptors                      = 128,
-      .nb_tx_descriptors                      = 128,
-      .rx_mempool                             = rx_pool};
-
-  retval = configure_port(&config);
-  if(retval != 0)
+  nexus_runtime_result runtime_result = nexus_runtime_create(&((nexus_runtime_config){.argc = argc, .argv = argv}));
+  if(sz_is_err(runtime_result))
   {
-    rte_mempool_free(rx_pool);
-    rte_exit(EXIT_FAILURE, "Port initialization failed: %s\n", rte_strerror(-retval));
+    printf("failed\n");
+    return -1;
   }
+
+  sz_arena_release(&runtime_result.data->arena);
+
+  // struct rte_mempool* mempool = sz_unwrap_or(nexus_mempool_create("test", 32, sizeof(u32) * 10, 4, 0, rte_socket_id(), 0), nullptr);
 
   h264_frame_t h264_frame = {0};
   if(h264_prepare_for_frame(2097152, &h264_frame) != SZ_H264_OK)
@@ -138,90 +153,93 @@ int main(int argc, char** argv)
      * |________________________________________|
      */
 
-  out_of_order_t out_of_order_test = {0};
-
-  struct rte_mbuf* rx_pkts[nb_pkts];
-
-  bool                b_is_initialized = false;
-  struct h264_decoder decoder          = {};
-
-  while(1)
-  {
-    u16 nb = rte_eth_rx_burst(config.port_id, 0, rx_pkts, nb_pkts);
-    for(u16 i = 0; i < nb; ++i)
-    {
-      // this is the metadata
-      const struct rte_mbuf* pkt = rx_pkts[i];
-      // L2
-      struct rte_ether_hdr* eth = rte_pktmbuf_mtod(pkt, struct rte_ether_hdr*);
-
-      if(unlikely(rte_be_to_cpu_16(eth->ether_type) != RTE_ETHER_TYPE_IPV4))
-        continue;
-
-      // rte_ether_hdr is always 14 bytes fixed
-      // L3
-      const struct rte_ipv4_hdr* ip       = (struct rte_ipv4_hdr*)(eth + 1);
-      uint8_t                    protocol = ip->next_proto_id;
-
-      // skip non-UDP protocol
-      if(protocol != IPPROTO_UDP)
-        continue;
-
-      // L4
-      const struct rte_udp_hdr* udp = (struct rte_udp_hdr*)((uint8_t*)ip + ip->ihl * 4);
-
-      if(rte_be_to_cpu_16(udp->dst_port) != 9000)
-        continue;
-
-      const uint8_t* rtp_data =
-          rte_pktmbuf_mtod(pkt, const uint8_t*) + sizeof(struct rte_ether_hdr) + ip->ihl * 4 + sizeof(struct rte_udp_hdr);
-      const u16 rtp_len = rte_be_to_cpu_16(udp->dgram_len) - sizeof(struct rte_udp_hdr);
-
-      sz_span rtp_span = sz_span_make(rtp_data, rtp_len);
-
-      struct rtp_packet rtp_pkt;
-      if(unlikely(rtp_parse(rtp_span, &rtp_pkt) != RTP_PARSE_OK))
-        continue;
-
-      // if(unlikely(b_is_initialized && rtp_pkt.sequence_number != out_of_order_test.expected))
-      //   printf("missing packet prev = %u, expected = %u, got = %u\n", out_of_order_test.prev_seq_num,
-      //       out_of_order_test.expected, rtp_pkt.sequence_number);
-
-      // wip
-      const h264_result frame_result = h264_get_frame(&decoder, &rtp_pkt, &h264_frame);
-
-      if(unlikely(frame_result != SZ_H264_OK))
-      {
-#ifdef DEBUG_BUILD
-        // RTE_LOG(ERR, USER1, "failed to get frame error %s\n", h264_result_str(frame_result));
-#endif
-        continue;
-      }
-
-      if(rtp_pkt.marker)
-      {
-        // end of the frame
-        // use the frame
-        // ........
-        // reset the arena
-        sz_arena_reset(&h264_frame.arena);
-      }
-
-      if(unlikely(!b_is_initialized))
-        b_is_initialized = true;
-
-      out_of_order_test.prev_seq_num = rtp_pkt.sequence_number;
-      seq_add(out_of_order_test.prev_seq_num, 1, &out_of_order_test.expected);
-
-      // rte_pktmbuf_dump(stdout, pkt, pkt->pkt_len);
-      // fflush(stdout);
-
-      rte_pktmbuf_free(rx_pkts[i]);
-    }
-  }
-
-  rte_mempool_free(rx_pool);
+  //   out_of_order_t out_of_order_test = {0};
+  //
+  //   struct rte_mbuf* rx_pkts[nb_pkts];
+  //
+  //   bool                b_is_initialized = false;
+  //   struct h264_decoder decoder          = {};
+  //
+  //   while(1)
+  //   {
+  //     u16 nb = rte_eth_rx_burst(config.port_id, 0, rx_pkts, nb_pkts);
+  //     for(u16 i = 0; i < nb; ++i)
+  //     {
+  //       // this is the metadata
+  //       const struct rte_mbuf* pkt = rx_pkts[i];
+  //       // L2
+  //       struct rte_ether_hdr* eth = rte_pktmbuf_mtod(pkt, struct rte_ether_hdr*);
+  //
+  //       if(unlikely(rte_be_to_cpu_16(eth->ether_type) != RTE_ETHER_TYPE_IPV4))
+  //         continue;
+  //
+  //       // rte_ether_hdr is always 14 bytes fixed
+  //       // L3
+  //       const struct rte_ipv4_hdr* ip       = (struct rte_ipv4_hdr*)(eth + 1);
+  //       uint8_t                    protocol = ip->next_proto_id;
+  //
+  //       // skip non-UDP protocol
+  //       if(protocol != IPPROTO_UDP)
+  //         continue;
+  //
+  //       // L4
+  //       const struct rte_udp_hdr* udp = (struct rte_udp_hdr*)((uint8_t*)ip + ip->ihl * 4);
+  //
+  //       if(rte_be_to_cpu_16(udp->dst_port) != 9000)
+  //         continue;
+  //
+  //       const uint8_t* rtp_data =
+  //           rte_pktmbuf_mtod(pkt, const uint8_t*) + sizeof(struct rte_ether_hdr) + ip->ihl * 4 + sizeof(struct rte_udp_hdr);
+  //       const u16 rtp_len = rte_be_to_cpu_16(udp->dgram_len) - sizeof(struct rte_udp_hdr);
+  //
+  //       sz_span rtp_span = sz_span_make(rtp_data, rtp_len);
+  //
+  //       struct rtp_packet rtp_pkt;
+  //       if(unlikely(rtp_parse(rtp_span, &rtp_pkt) != RTP_PARSE_OK))
+  //         continue;
+  //
+  //       // if(unlikely(b_is_initialized && rtp_pkt.sequence_number != out_of_order_test.expected))
+  //       //   printf("missing packet prev = %u, expected = %u, got = %u\n", out_of_order_test.prev_seq_num,
+  //       //       out_of_order_test.expected, rtp_pkt.sequence_number);
+  //
+  //       // wip
+  //       const h264_result frame_result = h264_get_frame(&decoder, &rtp_pkt, &h264_frame);
+  //
+  //       if(unlikely(frame_result != SZ_H264_OK))
+  //       {
+  // #ifdef DEBUG_BUILD
+  //         // RTE_LOG(ERR, USER1, "failed to get frame error %s\n", h264_result_str(frame_result));
+  // #endif
+  //         continue;
+  //       }
+  //
+  //       if(rtp_pkt.marker)
+  //       {
+  //         // end of the frame
+  //         // use the frame
+  //         // ........
+  //         // reset the arena
+  //         sz_arena_reset(&h264_frame.arena);
+  //       }
+  //
+  //       if(unlikely(!b_is_initialized))
+  //         b_is_initialized = true;
+  //
+  //       out_of_order_test.prev_seq_num = rtp_pkt.sequence_number;
+  //       seq_add(out_of_order_test.prev_seq_num, 1, &out_of_order_test.expected);
+  //
+  //       // rte_pktmbuf_dump(stdout, pkt, pkt->pkt_len);
+  //       // fflush(stdout);
+  //
+  //       rte_pktmbuf_free(rx_pkts[i]);
+  //     }
+  //   }
+  //
+  //   rte_mempool_free(rx_pool);
   lumen_destroy(lumen);
+  free(lumen);
+  sz_uring_destroy(uring);
+  free(uring);
 
   // (todo): why i am getting seg fault when i call these function
   // rte_eth_dev_stop(config.port_id);

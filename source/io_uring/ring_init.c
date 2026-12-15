@@ -287,5 +287,4 @@ void sz_uring_destroy(struct sz_uring_context* _Nonnull ctx)
   munmap(ctx->sq_ring, ctx->sq_size);
   if(!(ctx->flags & IORING_FEAT_SINGLE_MMAP))
     munmap(ctx->cq_ring, ctx->cq_size);
-  free(ctx);
 }

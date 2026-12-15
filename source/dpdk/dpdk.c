@@ -56,37 +56,6 @@ int init_eal(int argc, char** argv)
 // eal must needs to be initialized before calling this function
 int configure_port(struct dpdk_port_config* _Nonnull config)
 {
-  /*
-     * core idea:
-     *  DPDK Poll Mode Drivers (PMDs) are high-performance, optimized drivers for various network
-     * interface cards that bypass the traditional kernel network stack to reduce latency and
-     * improve throughput. They access Rx and Tx descriptors directly in a polling mode without
-     * relying on interrupts (except for Link Status Change notifications), enabling efficient
-     * packet reception and transmission in user-space applications.
-     */
-
-  /*
-     * There is a two model for a packet processing simplified idea:
-     * 1. run-to-completion model - everything happens on same lcore, receiving, processing and
-     sending
-     * 2. pipeline model - docs says:  one core polls the Rx descriptor ring(s) of one or more ports
-     via an API.
-     *    The application then passes received packets to another core via a ring for further
-     processing,
-     *    which may include transmission through the Tx descriptor ring using an API.
-
-      * In a synchronous run-to-completion model, a logical core (lcore)
-      * assigned to DPDK executes a packet processing loop that includes the following steps:
-      * Retrieve input packets using the PMD receive API
-      * Process each received packet individually, up to its forwarding
-      * Transmit output packets using the PMD transmit API
-
-      * In contrast, the asynchronous pipeline model assigns some logical cores to retrieve packets
-      * and others to process them. The application exchanges packets between cores via rings.
-     */
-
-  // (notes): so there is "port level" and "queue level" in DPDK
-
   int                     retval;
   struct rte_eth_dev_info dev_info  = {0};
   struct rte_eth_conf     port_conf = {0};
@@ -111,58 +80,31 @@ int configure_port(struct dpdk_port_config* _Nonnull config)
 
   // this is kinda reminding me of VkPhysicalDeviceFeatures :)
   if(TX_OFFLOAD_SUPPORTED(TX_OFFLOAD_VLAN_INSERT, RTE_ETH_TX_OFFLOAD_VLAN_INSERT))
-  {
     port_conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_VLAN_INSERT;
-    RTE_LOG(INFO, USER1, "Enabling TX_OFFLOAD_VLAN_INSERT feature\n");
-  }
 
   if(TX_OFFLOAD_SUPPORTED(TX_OFFLOAD_UDP_TSO, RTE_ETH_TX_OFFLOAD_UDP_TSO))
-  {
     port_conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_UDP_TSO;
-    RTE_LOG(INFO, USER1, "Enabling TX_OFFLOAD_UDP_TSO feature\n");
-  }
 
   if(TX_OFFLOAD_SUPPORTED(TX_OFFLOAD_IPV4_CKSUM, RTE_ETH_TX_OFFLOAD_IPV4_CKSUM))
-  {
     port_conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_IPV4_CKSUM;
-    RTE_LOG(INFO, USER1, "Enabling TX_OFFLOAD_IPV4_CKSUM feature\n");
-  }
 
   if(TX_OFFLOAD_SUPPORTED(TX_OFFLOAD_UDP_CKSUM, RTE_ETH_TX_OFFLOAD_UDP_CKSUM))
-  {
     port_conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_UDP_CKSUM;
-    RTE_LOG(INFO, USER1, "Enabling TX_OFFLOAD_UDP_CKSUM feature\n");
-  }
 
   if(TX_OFFLOAD_SUPPORTED(TX_OFFLOAD_TCP_CKSUM, RTE_ETH_TX_OFFLOAD_TCP_CKSUM))
-  {
     port_conf.txmode.offloads |= RTE_ETH_TX_OFFLOAD_TCP_CKSUM;
-    RTE_LOG(INFO, USER1, "Enabling TX_OFFLOAD_TCP_CKSUM feature\n");
-  }
 
   if(RX_OFFLOAD_SUPPORTED(RX_OFFLOAD_IPV4_CKSUM, RTE_ETH_RX_OFFLOAD_IPV4_CKSUM))
-  {
     port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TCP_CKSUM;
-    RTE_LOG(INFO, USER1, "Enabling RX_OFFLOAD_IPV4_CKSUM feature\n");
-  }
 
   if(RX_OFFLOAD_SUPPORTED(RX_OFFLOAD_TCP_CKSUM, RTE_ETH_RX_OFFLOAD_TCP_CKSUM))
-  {
     port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_TCP_CKSUM;
-    RTE_LOG(INFO, USER1, "Enabling RX_OFFLOAD_TCP_CKSUM feature\n");
-  }
 
   if(RX_OFFLOAD_SUPPORTED(RX_OFFLOAD_UDP_CKSUM, RTE_ETH_RX_OFFLOAD_UDP_CKSUM))
-  {
     port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_UDP_CKSUM;
-    RTE_LOG(INFO, USER1, "Enabling RX_OFFLOAD_UDP_CKSUM feature\n");
-  }
 
   if(RX_OFFLOAD_SUPPORTED(RX_OFFLOAD_VLAN_STRIP, RTE_ETH_RX_OFFLOAD_VLAN_STRIP))
-  {
     port_conf.rxmode.offloads |= RTE_ETH_RX_OFFLOAD_VLAN_STRIP;
-    RTE_LOG(INFO, USER1, "Enabling RX_OFFLOAD_VLAN_STRIP feature\n");
-  }
 
   if(config->nb_rx_queues > dev_info.max_rx_queues)
   {

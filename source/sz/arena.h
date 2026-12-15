@@ -4,7 +4,6 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <string.h>
 
 #include <asm-generic/errno-base.h>
 #include <sys/mman.h>
@@ -28,7 +27,7 @@ struct sz_arena_config
 
 struct sz_arena
 {
-  u8*   storage;
+  u8*   base;
   usize capacity;
   usize offset;
 };
@@ -38,24 +37,25 @@ static inline int sz_arena_init(const struct sz_arena_config* cfg, struct sz_are
   if(cfg == nullptr || out == nullptr || cfg->capacity == 0)
     return -EINVAL;
 
-  void* storage = mmap(nullptr, cfg->capacity, PROT_READ | PROT_WRITE,
+  void* base = mmap(nullptr, cfg->capacity, PROT_READ | PROT_WRITE,
       MAP_PRIVATE | MAP_ANONYMOUS | ((cfg->flags & ARENA_FLAG_HUGE_PAGES) ? MAP_HUGETLB : 0), -1, 0);
 
-  if(storage == MAP_FAILED)
+  if(base == MAP_FAILED)
     return -errno;
 
   if(cfg->pre_fault)
   {
-    int retval = madvise(storage, cfg->capacity, MADV_POPULATE_WRITE);
+    int retval = madvise(base, cfg->capacity, MADV_POPULATE_WRITE);
+
     if(retval != 0)
     {
       const int err = errno;
-      munmap(storage, cfg->capacity);
+      munmap(base, cfg->capacity);
       return -err;
     }
   }
 
-  out->storage  = (u8*)storage;
+  out->base     = (u8*)base;
   out->offset   = 0;
   out->capacity = cfg->capacity;
 
@@ -63,13 +63,13 @@ static inline int sz_arena_init(const struct sz_arena_config* cfg, struct sz_are
 }
 
 // todo: sz_arena_set_alignment
-[[_Clang::__no_sanitize__("unsigned-integer-overflow")]] static inline u8* sz_arena_alloc_aligned(struct sz_arena* self, usize n, usize alignment)
+[[_Clang::__no_sanitize__("unsigned-integer-overflow")]] static inline void* sz_arena_alloc_aligned(struct sz_arena* self,
+    usize n,
+    usize alignment)
 {
-  assert((alignment & (alignment - 1)) == 0);
-  if(unlikely(n > self->capacity))
-    return nullptr;
+  assert(alignment != 0 && (alignment & (alignment - 1)) == 0);
 
-  const uptr address        = (uptr)(self->storage + self->offset);
+  const uptr address        = (uptr)(self->base + self->offset);
   const uptr padding        = (-address) & (alignment - 1);
   const uptr aligned_offset = self->offset + padding;
 
@@ -78,20 +78,22 @@ static inline int sz_arena_init(const struct sz_arena_config* cfg, struct sz_are
     return nullptr;
 
   self->offset = aligned_offset + n;
-  return (u8*)(self->storage + aligned_offset);
+  return self->base + aligned_offset;
 }
 
-static __always_inline u8* sz_arena_alloc(struct sz_arena* self, usize n)
+static __always_inline void* sz_arena_alloc(struct sz_arena* self, usize n, usize align)
 {
-  return sz_arena_alloc_aligned(self, n, alignof(max_align_t));
+  return sz_arena_alloc_aligned(self, n, align);
 }
 
-static __always_inline u8* sz_arena_alloc_zeroed(struct sz_arena* self, usize n)
+static __always_inline void* sz_arena_alloc_zeroed(struct sz_arena* self, usize n, usize align)
 {
-  u8* addr = sz_arena_alloc(self, n);
-  if(addr == nullptr)
+  u8* addr = sz_arena_alloc(self, n, align);
+
+  if(unlikely(addr == nullptr))
     return nullptr;
-  memset(addr, 0, n);
+
+  __builtin_memset(addr, 0, n);
   return addr;
 }
 
@@ -107,9 +109,8 @@ static __always_inline usize sz_arena_pos(struct sz_arena* self)
 
 static __always_inline void sz_arena_release(struct sz_arena* self)
 {
-  if(self == nullptr || self->storage == nullptr)
+  if(self == nullptr || self->base == nullptr)
     return;
 
-  munmap(self->storage, self->capacity);
-  self->offset = 0;
+  munmap(self->base, self->capacity);
 }

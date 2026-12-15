@@ -73,7 +73,7 @@ static void handle_nal_single(sz_span rtp_payload, h264_frame_t* frame)
     RFC 6184 section 5.6
    */
 
-  u8* ptr = sz_arena_alloc(&frame->arena, rtp_payload.len + 3);
+  u8* ptr = sz_arena_alloc(&frame->arena, rtp_payload.len + 3, 1);
   if(!ptr)  // todo: handle error
     return;
 
@@ -566,10 +566,10 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
 
   if(sps.pic_order_cnt_type == 0)
   {
-    /* specs says: The value of log2_max_pic_order_cnt_lsb_minus4 shall be in the range of 0 to 12, inclusive. */
+    /* spec says: The value of log2_max_pic_order_cnt_lsb_minus4 shall be in the range of 0 to 12, inclusive. */
     SZ_CHECK((sps.log2_max_pic_order_cnt_lsb_minus4 = ue_s()) > 12, h264_sps_result, SZ_H264_INVALID_SYNTAX);
 
-    sps.max_pic_order_cnt_lsb = 1u << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
+    sps.max_pic_order_cnt_lsb = (u32)1 << (sps.log2_max_pic_order_cnt_lsb_minus4 + 4);
   }
   else if(sps.pic_order_cnt_type == 1)
   {
@@ -1717,7 +1717,7 @@ sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
     SZ_CHECK((slice_hdr.cabac_init_idc = ue_s()) > 2, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 
   slice_hdr.slice_qp_delta = se_s();
-  const i64 slice_qp_y     = 26 + pps->pic_init_qp_minus26 + (i64)slice_hdr.slice_qp_delta;
+  const i64 slice_qp_y     = (i64)26 + pps->pic_init_qp_minus26 + (i64)slice_hdr.slice_qp_delta;
 
   SZ_CHECK(slice_qp_y < -sps->qp_bd_offset_y || slice_qp_y > 51, h264_slice_result, SZ_H264_ERR_OUT_OF_RANGE);
 

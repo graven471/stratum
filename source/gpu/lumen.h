@@ -36,4 +36,4 @@ typedef struct lumen_context
 } lumen_context;
 
 sz_no_discard struct lumen_context* lumen_init();
-void                                lumen_destroy(struct lumen_context* context);
+void                                lumen_destroy(lumen_context* context);

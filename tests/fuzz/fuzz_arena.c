@@ -46,7 +46,7 @@ int LLVMFuzzerTestOneInput(const u8* data, usize size)
   if(sz_arena_init(&cfg, &arena) != 0)
     return 0;
 
-  u8* const   base = (u8*)arena.storage;
+  u8* const   base = (u8*)arena.base;
   struct live live[LIVE_MAX];
   usize       nlive = 0;
 
@@ -86,7 +86,7 @@ int LLVMFuzzerTestOneInput(const u8* data, usize size)
     }
     else /* zeroed alloc */
     {
-      p = sz_arena_alloc_zeroed(&arena, n);
+      p = sz_arena_alloc_zeroed(&arena, n, 8);
 
       if(n > cap - pos) /* definitely can't fit */
         FUZZ_CHECK(p == NULL);
