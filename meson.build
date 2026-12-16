@@ -41,7 +41,6 @@ threads = dependency('threads')
 # Sources.
 c_sources = files(
   'source/dpdk/dpdk.c',
-  'source/dpdk/nexus_device.c',
   'source/dpdk/nexus_runtime.c',
   'source/gpu/lumen.c',
   'source/gpu/volk_impl.c',

@@ -30,9 +30,5 @@ typedef struct nexus_device nexus_device;
 
 sz_define_result(nexus_device_result, struct nexus_device, nexus_result);
 
-sz_no_discard nexus_device_result nexus_device_query(nexus_port_id port);
-void                              nexus_device_dump(const struct nexus_device* dev, usize fd);
-
-sz_no_discard nexus_result device_find(const char* name, nexus_port_id* port);
 
 #endif
