@@ -1,0 +1,57 @@
+An access unit consists of one primary coded picture, zero or more corresponding redundant coded pictures, and zero or
+more non-VCL NAL units.
+
+note: we are not supporting redundant coded pictures.
+
+AU 0
+├── SPS
+├── PPS
+├── SEI
+└── Primary coded picture
+    ├── IDR slice 0
+    └── IDR slice 1
+
+AU 1
+└── Primary coded picture
+    ├── P slice 0
+    └── P slice 1
+
+AU 2
+└── Primary coded picture
+    └── B slice 0
+
+For progressive video, one access unit corresponds to one frame.
+
+example:
+Access Unit 0
+    AUD              (type 9)
+    SPS              (type 7)
+    PPS              (type 8)
+    SEI              (type 6)
+    IDR Slice 0      (type 5)
+    IDR Slice 1      (type 5)
+
+Access Unit 1
+    P Slice 0        (type 1)
+    P Slice 1        (type 1)
+
+Access Unit 2
+    P Slice 0        (type 1)
+    P Slice 1        (type 1)
+
+Here we have 10 NAL units, 6 slices, 3 access units and 3 decoded frames.
+
+The first access unit of each coded video sequence is an IDR access unit. All subsequent access units in the coded video
+sequence are non-IDR access units
+
+IDR access unit nal_unit_type is 5 and non-IDR access unit nal_unit_type is 1.
+IDR access unit IdrPicFlag is 1 and non-IDR access unit IdrPicFlag is 0.
+IDR access unit frame_num must be 0 non-IDR access unit Can be 0 or greater.
+IDR access unit can not contain P/B-slices.
+
+How do you detect the beginning of a new access unit?
+
+NAL units with nal_unit_type in the range of 14 to 18, inclusive (when present),
+
+In short after IDR slice if I receive AUD nal type then previous AU ends and the AUD
+becomes the first NAL unit of the new AU.

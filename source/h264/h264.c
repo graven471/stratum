@@ -1871,6 +1871,28 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
   switch(nal_pkt_type)
   {
     case NAL_TYPE_SINGLE:
+      /* 7.4.1.2.3 Order of NAL units and coded pictures and association to access units */
+      switch(nal_unit_type)
+      {
+        case H264_NAL_SEI:
+        case H264_NAL_SPS:
+        case H264_NAL_PPS:
+        case H264_NAL_AUD:
+        case 14:
+        case 15:
+        case 16:
+        case 17:
+        case 18:
+          if(decoder->b_is_prev_slice_hdr)
+          {
+            /* finalize old AU, begin processing of new and reset prev_slice_hdr we can submit to vulkan video here */
+          }
+          break;
+
+        default:
+          break;
+      }
+
       switch(nal_unit_type)
       {
         case H264_NAL_SPS:
@@ -1924,6 +1946,7 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
           if(unlikely(sz_is_err(result)))
             return result.error;
 
+          /* 7.4.1.2.4 Detection of the first VCL NAL unit of a primary coded picture */
           if(decoder->b_is_prev_slice_hdr && is_new_picture(decoder, &slice.data, nal_ref_idc, idr_pic_flag))
           {
             /* first VCL nal unit of a new picture */
