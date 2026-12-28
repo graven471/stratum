@@ -37,8 +37,7 @@
 #include <unistd.h>
 
 #include "dpdk/dpdk.h"
-#include "dpdk/nexus_device.h"
-#include "dpdk/nexus_runtime.h"
+
 #include "h264/h264.h"
 #include "io_uring/ring_init.h"
 #include "rtp/parser.h"
@@ -46,7 +45,6 @@
 #include "sz/arena.h"
 #include "sz/common.h"
 #include "sz/span.h"
-#include "sz/sz_result.h"
 #include "sz/sz_types.h"
 #include "gpu/lumen.h"
 

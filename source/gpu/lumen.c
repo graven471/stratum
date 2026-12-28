@@ -6,7 +6,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <lib/volk.h>
+#include <external/volk.h>
 #include <vulkan/vk_platform.h>
 #include <vulkan/vulkan_core.h>
 

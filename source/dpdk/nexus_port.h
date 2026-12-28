@@ -2,7 +2,6 @@
 #define HEADER_source_dpdk_nexus_port_h
 
 #include "dpdk/nexus_device.h"
-#include "dpdk/nexus_mempool.h"
 #include "dpdk/nexus_result.h"
 #include "dpdk/nexus_types.h"
 #include "sz/sz_result.h"

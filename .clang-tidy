@@ -1,0 +1,51 @@
+---
+# C23. Supply -std=c23 (or -std=gnu23), target, defines and include
+# paths through compile_commands.json. Keep the build's warning policy.
+InheritParentConfig: false
+WarningsAsErrors: ''
+SystemHeaders: false
+
+# Include non-system headers except vendored code. Adjust for your tree.
+HeaderFilterRegex: '.*'
+ExcludeHeaderFilterRegex: '(^|[/\\])(third_party|external|vendor|_deps)([/\\]|$)'
+
+Checks:
+  - '-*'
+
+  # Path-sensitive analysis, including allocation lifetimes and libc calls.
+  - clang-analyzer-core.*
+  - clang-analyzer-deadcode.DeadStores
+  - clang-analyzer-unix.*
+  - clang-analyzer-security.insecureAPI.gets
+
+  # Sizes, memory operations and integer arithmetic.
+  - bugprone-sizeof-expression
+  - bugprone-suspicious-memory-comparison
+  - bugprone-suspicious-memset-usage
+  - bugprone-misplaced-pointer-arithmetic-in-alloc
+  - bugprone-not-null-terminated-result
+  - bugprone-implicit-widening-of-multiplication-result
+  - bugprone-integer-division
+  - bugprone-misplaced-widening-cast
+  - bugprone-too-small-loop-variable
+  - bugprone-incorrect-roundings
+
+  # Control flow and expression mistakes.
+  - bugprone-assignment-in-if-condition
+  - bugprone-branch-clone
+  - bugprone-infinite-loop
+  - bugprone-redundant-branch-condition
+  - bugprone-suspicious-semicolon
+  - bugprone-suspicious-string-compare
+  - bugprone-switch-missing-default-case
+  - misc-redundant-expression
+  - readability-misleading-indentation
+
+  # Macro expansion and preprocessing.
+  - bugprone-assert-side-effect
+  - bugprone-macro-parentheses
+  - bugprone-macro-repeated-side-effects
+  - bugprone-multiple-statement-macro
+  - bugprone-suspicious-include
+  - readability-duplicate-include
+...

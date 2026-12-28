@@ -1,0 +1,25 @@
+An Access Unit (AU) is sequence of NAL units whose decoding produces exactly one primary coded picture.
+
+For progressive video, one access unit corresponds to one frame.
+
+example:
+Access Unit 0
+    AUD              (type 9)
+    SPS              (type 7)
+    PPS              (type 8)
+    SEI              (type 6)
+    IDR Slice 0      (type 5)
+    IDR Slice 1      (type 5)
+
+Access Unit 1
+    P Slice 0        (type 1)
+    P Slice 1        (type 1)
+
+Access Unit 2
+    P Slice 0        (type 1)
+    P Slice 1        (type 1)
+
+Here we have 10 NAL units, 6 slices, 3 access units and 3 decoded frames.
+
+The first access unit of each coded video sequence is an IDR access unit. All subsequent access units in the coded video
+sequence are non-IDR access units

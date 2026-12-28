@@ -284,6 +284,17 @@ struct h264_decoder
   struct h264_picture_parameter_set  pps[H264_MAX_PPS_COUNT];
 
   // other decoder stuffs
+  const struct h264_sequence_parameter_set* active_sps;
+  const struct h264_picture_parameter_set*  active_pps;
+
+  bool b_is_prev_slice_hdr;
+
+  struct h264_slice_header prev_slice_hdr;
+
+  u32 prev_pic_order_cnt_type;
+
+  u8 prev_nal_ref_idc;
+  u8 prev_idr_pic_flag;
 };
 
 typedef enum
@@ -351,11 +362,7 @@ sz_define_result(h264_slice_result, h264_slice_header, h264_result);
 sz_no_discard h264_sps_result h264_parse_sps(sz_span data);
 sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_sequence_parameter_set sps_table[H264_MAX_SPS_COUNT]);
 
-sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
-    const struct h264_sequence_parameter_set                    sps_table[H264_MAX_SPS_COUNT],
-    const struct h264_picture_parameter_set                     pps_table[H264_MAX_PPS_COUNT],
-    const u8                                                    nal_unit_type,
-    const u8                                                    nal_ref_idc);
+sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data, struct h264_decoder* decoder, const u8 nal_unit_type, const u8 nal_ref_idc);
 
 h264_result h264_prepare_for_frame(usize payload_capacity, h264_frame_t* frame);
 h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet* _Nonnull packet, h264_frame_t* frame);

@@ -55,6 +55,7 @@ c_sources = files(
 )
 
 inc = include_directories('source/')
+vendor_inc = include_directories('external/')
 dpdk = dependency('libdpdk')
 vulkan = dependency('vulkan')
 
@@ -63,7 +64,7 @@ subdir('tests')
 executable(
   'stratum',
   c_sources,
-  include_directories: inc,
+  include_directories: [inc, vendor_inc],
   dependencies: [threads, dpdk, vulkan],
   install: true,
 )

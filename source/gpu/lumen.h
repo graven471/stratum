@@ -3,7 +3,7 @@
 /* (todo): rewrite this */
 
 #include "sz/sz_types.h"
-#include <lib/volk.h>
+#include <external/volk.h>
 #include <vulkan/vulkan_core.h>
 
 #define VK_CHECK(x)                                                                                                    \

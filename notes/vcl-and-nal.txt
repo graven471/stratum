@@ -1,0 +1,43 @@
+- VCL (Video Coding Layer) reprsents the compressed picture information.
+
+- NAL (Network Abstraction Layer) encapsulates that information and associated metadata
+  into nal units.
+
+Nal units are classified into two categories.
+
+VCL Nal units
+
+Carry encoded picture data.
+
+nal_unit_type              Description
+1                            Coded slice of a non-IDR picture
+2                            Coded slice data partition A
+3                            Coded slice data parition B
+4                            Coded slice data partition C
+5                            coded slice of an IDR picture
+
+Non VCL NAL units
+Carry configuration, supplemental information or stream structure information.
+
+nal_unit_type              Description
+6                            SEI
+7                            SPS
+8                            PPS
+9                            Access unit delimeter
+10                           End of sequence
+11                           End of stream
+12                           Filer data
+
+Relationship to access units
+
+Access Unit
+├── SPS           Non-VCL
+├── PPS           Non-VCL
+├── SEI           Non-VCL
+├── IDR Slice 0   VCL
+├── IDR Slice 1   VCL
+└── IDR Slice 2   VCL
+
+The three VCL NAL units collectively encode one picture.
+
+Every access unit contains VCL NAL units. Non-VCL NAL units are optional within an access unit.
