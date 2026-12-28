@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include <sys/cdefs.h>
 #include <sys/types.h>
 
 #include "rtp/parser.h"
@@ -56,33 +57,63 @@ static inline nal_packet_type_t get_nal_packet_type(u8 nal)
   return nal_type_table[nal & 0x1F];
 }
 
-static void handle_nal_single(sz_span rtp_payload, h264_frame_t* frame)
+sz_no_discard h264_decoder_result h264_decoder_init(struct h264_decoder_config* cfg)
 {
-  /*
-     0                   1                   2                   3
-     0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1 2 3 4 5 6 7 8 9 0 1
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |F|NRI|  Type   |                                               |
-    +-+-+-+-+-+-+-+-+                                               |
-    |                                                               |
-    |               Bytes 2..n of a single NAL unit                 |
-    |                                                               |
-    |                               +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    |                               :...OPTIONAL RTP padding        |
-    +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
-    Figure 2.  RTP payload format for single NAL unit packet
-    RFC 6184 section 5.6
+  if(cfg->bitstream_cfg.capacity == 0 || cfg->metadata_cfg.capacity == 0)
+    return sz_err(h264_decoder_result, SZ_H264_ERR_INVALID_ARGUMENT);
+
+  struct h264_decoder decoder = {};
+
+  cfg->metadata_cfg.capacity = sz_max((1U << 15) * sizeof *decoder.current_au.slice_offsets, cfg->metadata_cfg.capacity);
+  cfg->bitstream_cfg.capacity = sz_max((1U << 22), cfg->bitstream_cfg.capacity);
+
+  if(sz_arena_init(&cfg->bitstream_cfg, &decoder.bitstream_arena) != 0)
+    return sz_err(h264_decoder_result, SZ_H264_MEMORY_ERROR);
+
+  if(sz_arena_init(&cfg->metadata_cfg, &decoder.metadata_arena) != 0)
+  {
+    sz_arena_release(&decoder.bitstream_arena);
+    return sz_err(h264_decoder_result, SZ_H264_MEMORY_ERROR);
+  }
+
+  decoder.current_au.slice_offsets = sz_arena_alloc(&decoder.metadata_arena,
+      (1U << 15) * sizeof *decoder.current_au.slice_offsets, sizeof *decoder.current_au.slice_offsets);
+
+  decoder.current_au.bitstream = sz_arena_alloc(&decoder.bitstream_arena, (1U << 22), sizeof *decoder.current_au.bitstream);
+
+  decoder.current_au.bitstream_capacity = 1U << 22;  // 4 MiB
+  decoder.current_au.slice_capacity     = 1U << 15;  // 32,768 entries
+
+  return sz_ok(h264_decoder_result, decoder);
+}
+
+sz_no_discard static __always_inline h264_result h264_append_annexb_slice(sz_span rtp_payload, struct h264_decoder* decoder)
+{
+  /* (todo): we want to get rid of this copy instead of receiving frame in rte_pkt and having rtp_payload
+   * just receive directly in bitstream arena if possible
+   * before processing [ETH][IP][UDP][RTP][NAL Header][Slice Data]
+   * after processing  [00000000000000001][NAL Header][Slice Data]
    */
+  const usize              annex_b_len = 3;
+  struct h264_access_unit* au          = &decoder->current_au;
 
-  u8* ptr = sz_arena_alloc(&frame->arena, rtp_payload.len + 3, 1);
-  if(!ptr)  // todo: handle error
-    return;
+  if(unlikely(au->bitstream_size + rtp_payload.len + annex_b_len > au->bitstream_capacity))
+    return SZ_H264_ERR_OUT_OF_MEMORY;
 
-  // layout is 00 00 01 | nal_header | rest
+  if(unlikely(au->slice_count >= au->slice_capacity))
+    return SZ_H264_ERR_OUT_OF_MEMORY;
+
+  au->slice_offsets[au->slice_count++] = (u32)au->bitstream_size;
+  u8* ptr                              = &au->bitstream[au->bitstream_size];
+
+  /*  00 00 01 | nal_header | rest */
   ptr[0] = 0;
   ptr[1] = 0;
   ptr[2] = 1;
-  rte_memcpy(ptr + 3, rtp_payload.ptr, rtp_payload.len);
+  rte_memcpy(ptr + annex_b_len, rtp_payload.ptr, rtp_payload.len);
+  au->bitstream_size += rtp_payload.len + annex_b_len;
+
+  return SZ_H264_OK;
 }
 
 static void handle_nal_fu_a(sz_span rtp_payload)
@@ -143,14 +174,6 @@ static void handle_nal_fu_a(sz_span rtp_payload)
   // start = 1, end = 0 -> start of fragmented packet
   // start = 0, end = 0 -> middle of fragmented packet
   // start = 0, end = 1 -> end of fragment packet
-}
-
-h264_result h264_prepare_for_frame(usize payload_capacity, h264_frame_t* frame)
-{
-  struct sz_arena_config cfg = {.capacity = payload_capacity, .flags = ARENA_FLAG_HUGE_PAGES, .pre_fault = true};
-  if(sz_arena_init(&cfg, &frame->arena) != 0)
-    return SZ_H264_MEMORY_ERROR;
-  return SZ_H264_OK;
 }
 
 typedef struct
@@ -652,8 +675,9 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
 
   const u32 pic_width_in_mbs        = sps.pic_width_in_mbs_minus1 + 1;
   const u32 pic_height_in_map_units = sps.pic_height_in_map_units_minus1 + 1;
-  const u32 frame_height_in_mbs     = (2 - sps.frame_mbs_only_flag) * pic_height_in_map_units;
-  const u32 pic_size_in_mbs         = pic_width_in_mbs * frame_height_in_mbs;
+  /* we already validated pic_height_in_map_units_minus1 */
+  const u32 frame_height_in_mbs = (2 - sps.frame_mbs_only_flag) * pic_height_in_map_units;
+  const u32 pic_size_in_mbs     = pic_width_in_mbs * frame_height_in_mbs;
 
   /* Annex A: picture dimension constraints */
   SZ_CHECK((u64)pic_width_in_mbs * pic_width_in_mbs > (u64)(8u * max_fs), h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
@@ -1799,43 +1823,54 @@ static inline bool is_new_picture(const struct h264_decoder* decoder,
     const u8                                                 nal_ref_idc,
     const u8                                                 idr_pic_flag)
 {
-  const struct h264_slice_header* const prev_slice_hdr = &decoder->prev_slice_hdr;
+  const bool bottom_field_flag_present = decoder->prev_slice_info.field_pic_flag == 1 && curr_slice_hdr->field_pic_flag == 1;
 
-  const bool bottom_field_flag_present = prev_slice_hdr->field_pic_flag == 1 && curr_slice_hdr->field_pic_flag == 1;
+  return (decoder->prev_slice_info.frame_num != curr_slice_hdr->frame_num)
+         || (decoder->prev_slice_info.pic_parameter_set_id != curr_slice_hdr->pic_parameter_set_id)
+         || (decoder->prev_slice_info.field_pic_flag != curr_slice_hdr->field_pic_flag)
+         || (bottom_field_flag_present && decoder->prev_slice_info.bottom_field_flag != curr_slice_hdr->bottom_field_flag)
+         || (decoder->prev_slice_info.nal_ref_idc == 0 ? nal_ref_idc != 0 : nal_ref_idc == 0)
 
-  // const struct h264_picture_parameter_set* const  prev_pps = &decoder->pps[prev->pic_parameter_set_id];
-  // const struct h264_sequence_parameter_set* const prev_sps = &decoder->sps[prev_pps->seq_parameter_set_id];
-  // const u32                                       prev_pic_order_cnt_type = prev_sps->pic_order_cnt_type;
+         || (decoder->prev_slice_info.pic_order_cnt_type == 0 && decoder->active_sps->pic_order_cnt_type == 0
+             && (decoder->prev_slice_info.pic_order_cnt_lsb != curr_slice_hdr->pic_order_cnt_lsb
+                 || decoder->prev_slice_info.delta_pic_order_cnt_bottom != curr_slice_hdr->delta_pic_order_cnt_bottom))
 
-  return (prev_slice_hdr->frame_num != curr_slice_hdr->frame_num)
-         || (prev_slice_hdr->pic_parameter_set_id != curr_slice_hdr->pic_parameter_set_id)
-         || (prev_slice_hdr->field_pic_flag != curr_slice_hdr->field_pic_flag)
-         || (bottom_field_flag_present && prev_slice_hdr->bottom_field_flag != curr_slice_hdr->bottom_field_flag)
-         || (decoder->prev_nal_ref_idc == 0 ? nal_ref_idc != 0 : nal_ref_idc == 0)
+         || (decoder->prev_slice_info.pic_order_cnt_type == 1 && decoder->active_sps->pic_order_cnt_type == 1
+             && (decoder->prev_slice_info.delta_pic_order_cnt[0] != curr_slice_hdr->delta_pic_order_cnt[0]
+                 || decoder->prev_slice_info.delta_pic_order_cnt[1] != curr_slice_hdr->delta_pic_order_cnt[1]))
 
-         || (decoder->prev_pic_order_cnt_type == 0 && decoder->active_sps->pic_order_cnt_type == 0
-             && (prev_slice_hdr->pic_order_cnt_lsb != curr_slice_hdr->pic_order_cnt_lsb
-                 || prev_slice_hdr->delta_pic_order_cnt_bottom != curr_slice_hdr->delta_pic_order_cnt_bottom))
-
-         || (decoder->prev_pic_order_cnt_type == 1 && decoder->active_sps->pic_order_cnt_type == 1
-             && (prev_slice_hdr->delta_pic_order_cnt[0] != curr_slice_hdr->delta_pic_order_cnt[0]
-                 || prev_slice_hdr->delta_pic_order_cnt[1] != curr_slice_hdr->delta_pic_order_cnt[1]))
-
-         || (decoder->prev_idr_pic_flag != idr_pic_flag)
-         || (idr_pic_flag == 1 && decoder->prev_idr_pic_flag == 1 && (prev_slice_hdr->idr_pic_id != curr_slice_hdr->idr_pic_id));
+         || (decoder->prev_slice_info.idr_pic_flag != idr_pic_flag)
+         || (idr_pic_flag == 1 && decoder->prev_slice_info.idr_pic_flag == 1
+             && (decoder->prev_slice_info.idr_pic_id != curr_slice_hdr->idr_pic_id));
 }
 
-h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet* _Nonnull packet, h264_frame_t* frame)
+static __always_inline void h264_finalize_access_unit(struct h264_decoder* decoder)
 {
-  // 96 = H264
+  struct h264_access_unit* au   = &decoder->current_au;
+  au->frame_num                 = 0;
+  au->is_intra                  = 0;
+  au->idr_pic_flag              = 0;
+  au->is_reference              = 0;
+  au->idr_pic_id                = 0;
+  au->rtp_timestamp             = 0;
+  au->picture_parameter_set_id  = 0;
+  au->sequence_parameter_set_id = 0;
+  au->complementary_field_pair  = 0;
+  au->bottom_field_flag         = 0;
+  au->pic_order_cnt[0]          = 0;
+  au->pic_order_cnt[1]          = 0;
+  au->slice_count               = 0;
+  au->bitstream_size            = 0;
+}
+
+h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet)
+{
   if(unlikely((packet->payload_type != RTP_PT_H264)))
     return SZ_H264_INVALID_SYNTAX;
 
-  sz_span payload = packet->payload;
+  sz_span  payload = packet->payload;
+  const u8 nal     = payload.ptr[0];
 
-  const u8 nal = *sz_span_first(payload);
-
-  // this is forbidden bit and must be 0
   if(unlikely(((nal >> 7) & 0x01) != 0))
     return SZ_H264_INVALID_SYNTAX;
 
@@ -1845,9 +1880,6 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
   const u8                nal_unit_type = nal & 0x1F;
   const u8                idr_pic_flag  = nal_unit_type == 5;
 
-  // specs says:
-  //  nal_ref_idc shall not be equal to 0 for NAL units with nal_unit_type equal to 5.
-  //  nal_ref_idc shall be equal to 0 for all NAL units having nal_unit_type equal to 6, 9, 10, 11, or 12.
   switch(nal_unit_type)
   {
     case 5:
@@ -1886,6 +1918,8 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
           if(decoder->b_is_prev_slice_hdr)
           {
             /* finalize old AU, begin processing of new and reset prev_slice_hdr we can submit to vulkan video here */
+            h264_finalize_access_unit(decoder);
+            decoder->b_is_prev_slice_hdr = false;
           }
           break;
 
@@ -1950,24 +1984,73 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
           if(decoder->b_is_prev_slice_hdr && is_new_picture(decoder, &slice.data, nal_ref_idc, idr_pic_flag))
           {
             /* first VCL nal unit of a new picture */
+            const struct h264_access_unit*     au   = &decoder->current_au;
+            const struct h264_prev_slice_info* prev = &decoder->prev_slice_info;
+
+            /* temp dump */
             fprintf(stderr,
-                "[H264][AU] frame_num=%u | PPS=%u | IDR=%s | nal_ref_idc=%u | "
-                "POC_type=%u | POC_lsb=%u | slice_type=%u | first_mb=%u\n",
-                (unsigned)decoder->prev_slice_hdr.frame_num, (unsigned)decoder->prev_slice_hdr.pic_parameter_set_id,
-                decoder->prev_idr_pic_flag ? "yes" : "no", (unsigned)decoder->prev_nal_ref_idc,
-                (unsigned)decoder->prev_pic_order_cnt_type, (unsigned)decoder->prev_slice_hdr.pic_order_cnt_lsb,
-                (unsigned)(decoder->prev_slice_hdr.slice_type % 5), (unsigned)decoder->prev_slice_hdr.first_mb_in_slice);
+                "[H264][AU] RTP_TS=%u | frame_num=%u | SPS=%u | PPS=%u | "
+                "IDR=%u | idr_pic_id=%u | intra=%u | ref=%u | nal_ref_idc=%u | "
+                "slice_type=%u | slices=%u | bytes=%zu | "
+                "POC_type=%u | POC_lsb=%u | POC=[%d, %d] | "
+                "field=%u | bottom=%u | complementary=%u\n",
+                (unsigned)au->rtp_timestamp, (unsigned)au->frame_num, (unsigned)au->sequence_parameter_set_id,
+                (unsigned)au->picture_parameter_set_id, (unsigned)au->idr_pic_flag, (unsigned)au->idr_pic_id,
+                (unsigned)au->is_intra, (unsigned)au->is_reference, (unsigned)prev->nal_ref_idc,
+                (unsigned)(prev->slice_type), (unsigned)au->slice_count, au->bitstream_size, (unsigned)prev->pic_order_cnt_type,
+                (unsigned)prev->pic_order_cnt_lsb, (int)au->pic_order_cnt[0], (int)au->pic_order_cnt[1],
+                (unsigned)au->field_pic_flag, (unsigned)au->bottom_field_flag, (unsigned)au->complementary_field_pair);
+
+            fprintf(stderr, "          slice_offsets = [");
+
+            for(u32 i = 0; i < au->slice_count; ++i)
+              fprintf(stderr, "%s%u", i ? ", " : "", (unsigned)au->slice_offsets[i]);
+
+            fprintf(stderr, "]\n");
+
+            h264_finalize_access_unit(decoder);
+            decoder->b_is_prev_slice_hdr = false;
+          }
+
+          if(decoder->current_au.slice_count == 0)
+          {
+            struct h264_access_unit* au   = &decoder->current_au;
+            au->picture_parameter_set_id  = slice.data.pic_parameter_set_id;
+            au->sequence_parameter_set_id = decoder->active_sps->seq_parameter_set_id;
+            au->idr_pic_id                = idr_pic_flag ? slice.data.idr_pic_id : 0;
+            au->frame_num                 = slice.data.frame_num;
+            au->bottom_field_flag         = slice.data.bottom_field_flag;
+            au->idr_pic_flag              = idr_pic_flag;
+            au->rtp_timestamp             = packet->timestamp;
+            au->is_reference              = nal_ref_idc != 0;
+            au->field_pic_flag            = slice.data.field_pic_flag;
+            au->is_intra                  = 0;
+            au->complementary_field_pair  = 0;
+            au->pic_order_cnt[0]          = 0;
+            au->pic_order_cnt[1]          = 0;
           }
 
           /* [00 00 00 01] [nal_header] [slice_header] [slice_data] */
-          handle_nal_single(payload, frame);
+          if(unlikely(h264_append_annexb_slice(payload, decoder) != SZ_H264_OK))
+            return SZ_H264_ERR_OUT_OF_MEMORY;
 
-          /* (fixme): do not copy whole struct copy only stuffs that I need */
-          decoder->prev_slice_hdr          = slice.data;
-          decoder->prev_nal_ref_idc        = nal_ref_idc;
-          decoder->prev_idr_pic_flag       = idr_pic_flag;
-          decoder->prev_pic_order_cnt_type = decoder->active_sps->pic_order_cnt_type;
-          decoder->b_is_prev_slice_hdr     = true;
+          /* (todo): later abstract this into a separate function */
+          decoder->b_is_prev_slice_hdr = true;
+          decoder->prev_slice_info     = (struct h264_prev_slice_info){
+              .slice_type                 = slice.data.slice_type % 5,
+              .pic_order_cnt_type         = decoder->active_sps->pic_order_cnt_type,
+              .pic_order_cnt_lsb          = slice.data.pic_order_cnt_lsb,
+              .delta_pic_order_cnt[0]     = slice.data.delta_pic_order_cnt[0],
+              .delta_pic_order_cnt[1]     = slice.data.delta_pic_order_cnt[1],
+              .delta_pic_order_cnt_bottom = slice.data.delta_pic_order_cnt_bottom,
+              .frame_num                  = slice.data.frame_num,
+              .idr_pic_id                 = slice.data.idr_pic_id,
+              .pic_parameter_set_id       = slice.data.pic_parameter_set_id,
+              .field_pic_flag             = slice.data.field_pic_flag,
+              .nal_ref_idc                = nal_ref_idc,
+              .idr_pic_flag               = idr_pic_flag,
+              .bottom_field_flag          = slice.data.bottom_field_flag,
+          };
 
           break;
 
@@ -1992,4 +2075,11 @@ h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet
   }
 
   return SZ_H264_OK;
+}
+
+
+void h264_decoder_destroy(struct h264_decoder* self)
+{
+  sz_arena_reset(&self->bitstream_arena);
+  sz_arena_reset(&self->metadata_arena);
 }

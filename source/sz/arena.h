@@ -73,7 +73,6 @@ static inline int sz_arena_init(const struct sz_arena_config* cfg, struct sz_are
   const uptr padding        = (-address) & (alignment - 1);
   const uptr aligned_offset = self->offset + padding;
 
-  /* thank you libfuzzer :p */
   if(unlikely(aligned_offset + n > self->capacity))
     return nullptr;
 

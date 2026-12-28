@@ -45,6 +45,7 @@
 #include "sz/arena.h"
 #include "sz/common.h"
 #include "sz/span.h"
+#include "sz/sz_result.h"
 #include "sz/sz_types.h"
 #include "gpu/lumen.h"
 
@@ -110,9 +111,20 @@ int main(int argc, char** argv)
     rte_exit(EXIT_FAILURE, "Port initialization failed: %s\n", rte_strerror(-retval));
   }
 
-  h264_frame_t h264_frame = {0};
-  if(h264_prepare_for_frame(2097152, &h264_frame) != SZ_H264_OK)
-    exit(1);
+  struct h264_decoder_config dec_cfg = {/* */
+      .bitstream_cfg =
+          {
+              .capacity  = 1u << 22,
+              .pre_fault = true,
+              .flags     = ARENA_FLAG_HUGE_PAGES,
+          },
+      .metadata_cfg = {
+          .capacity  = 1u << 18,
+          .pre_fault = false,
+          .flags     = ARENA_FLAG_NONE,
+      }};
+
+  struct h264_decoder decoder = sz_unwrap(h264_decoder_init(&dec_cfg));
 
   constexpr u16 nb_pkts = 32;
   /*
@@ -144,8 +156,7 @@ int main(int argc, char** argv)
 
   struct rte_mbuf* rx_pkts[nb_pkts];
 
-  bool                b_is_initialized = false;
-  struct h264_decoder decoder          = {};
+  bool b_is_initialized = false;
 
   while(1)
   {
@@ -189,8 +200,7 @@ int main(int argc, char** argv)
       //   printf("missing packet prev = %u, expected = %u, got = %u\n", out_of_order_test.prev_seq_num,
       //       out_of_order_test.expected, rtp_pkt.sequence_number);
 
-      // wip
-      const h264_result frame_result = h264_get_frame(&decoder, &rtp_pkt, &h264_frame);
+      const h264_result frame_result = h264_process_rtp_packet(&decoder, &rtp_pkt);
 
       if(unlikely(frame_result != SZ_H264_OK))
       {
@@ -198,15 +208,6 @@ int main(int argc, char** argv)
         RTE_LOG(ERR, USER1, "failed to get frame error %s\n", h264_result_str(frame_result));
 #endif
         continue;
-      }
-
-      if(rtp_pkt.marker)
-      {
-        // end of the frame
-        // use the frame
-        // ........
-        // reset the arena
-        sz_arena_reset(&h264_frame.arena);
       }
 
       if(unlikely(!b_is_initialized))
@@ -222,6 +223,7 @@ int main(int argc, char** argv)
     }
   }
 
+  h264_decoder_destroy(&decoder);
   rte_mempool_free(rx_pool);
   lumen_destroy(lumen);
   free(lumen);

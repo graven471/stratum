@@ -20,11 +20,6 @@ enum
   H264_MAX_MB_HEIGHT = 1055,
 };
 
-typedef struct
-{
-  u32             timestamp;
-  struct sz_arena arena;
-} h264_frame_t;
 
 /* ITU-T H.264, Table A-1 — Level limits */
 static constexpr u32 max_dpb_mbs_table[256] = {
@@ -278,23 +273,60 @@ enum h264_slice_type
   H264_SLICE_SI = 4,
 };
 
+/* (todo): currently this has some duplicates handle that later */
 struct h264_decoder
 {
   struct h264_sequence_parameter_set sps[H264_MAX_SPS_COUNT];
   struct h264_picture_parameter_set  pps[H264_MAX_PPS_COUNT];
 
-  // other decoder stuffs
   const struct h264_sequence_parameter_set* active_sps;
   const struct h264_picture_parameter_set*  active_pps;
 
+  struct sz_arena bitstream_arena;
+  struct sz_arena metadata_arena;
+
+  struct h264_access_unit
+  {
+    u8*   bitstream;
+    usize bitstream_size;
+    usize bitstream_capacity;
+
+    u32* slice_offsets;
+    u32  slice_count;
+    u32  slice_capacity;
+    u32  rtp_timestamp;
+
+    u16 frame_num;
+    u16 idr_pic_id;
+
+    u8  picture_parameter_set_id;
+    u8  sequence_parameter_set_id;
+    u8  idr_pic_flag;
+    u8  bottom_field_flag;
+    u8  field_pic_flag;
+    u8  is_intra;
+    u8  is_reference;
+    u8  complementary_field_pair;
+    i32 pic_order_cnt[2];
+  } current_au;
+
   bool b_is_prev_slice_hdr;
 
-  struct h264_slice_header prev_slice_hdr;
-
-  u32 prev_pic_order_cnt_type;
-
-  u8 prev_nal_ref_idc;
-  u8 prev_idr_pic_flag;
+  struct h264_prev_slice_info
+  {
+    u32 pic_order_cnt_type;
+    u32 pic_parameter_set_id;
+    u32 idr_pic_id;
+    u32 pic_order_cnt_lsb;
+    u32 frame_num;
+    u32 slice_type;
+    i32 delta_pic_order_cnt[2];
+    i32 delta_pic_order_cnt_bottom;
+    u8  field_pic_flag;
+    u8  nal_ref_idc;
+    u8  idr_pic_flag;
+    u8  bottom_field_flag;
+  } prev_slice_info;
 };
 
 typedef enum
@@ -304,8 +336,11 @@ typedef enum
   SZ_H264_NOT_IMPLEMENTED,
   SZ_H264_INTERNAL_ERROR,
   SZ_H264_MEMORY_ERROR,
+  SZ_H264_ERR_OUT_OF_MEMORY,
 
   SZ_H264_INVALID_SYNTAX,
+
+  SZ_H264_ERR_INVALID_ARGUMENT,
 
   SZ_H264_ERR_TRUNCATED,            // bitreader ran off the end
   SZ_H264_ERR_BAD_NAL,              // forbidden_zero_bit set, or wrong nal_unit_type
@@ -333,8 +368,10 @@ static inline const char* h264_result_str(h264_result r)
     C(SZ_H264_UNSET)
     C(SZ_H264_OK)
     C(SZ_H264_NOT_IMPLEMENTED)
+    C(SZ_H264_ERR_INVALID_ARGUMENT)
     C(SZ_H264_INTERNAL_ERROR)
     C(SZ_H264_MEMORY_ERROR)
+    C(SZ_H264_ERR_OUT_OF_MEMORY)
     C(SZ_H264_INVALID_SYNTAX)
     C(SZ_H264_ERR_TRUNCATED)
     C(SZ_H264_ERR_BAD_NAL)
@@ -354,15 +391,25 @@ static inline const char* h264_result_str(h264_result r)
   return "SZ_H264_UNKNOWN";
 }
 
+typedef struct h264_decoder_config
+{
+  struct sz_arena_config bitstream_cfg;
+  struct sz_arena_config metadata_cfg;
+  /* more stuffs */
+} h264_decoder_config;
+
 sz_define_void_result(h264_void_result, h264_result);
 sz_define_result(h264_sps_result, struct h264_sequence_parameter_set, h264_result);
 sz_define_result(h264_pps_result, struct h264_picture_parameter_set, h264_result);
 sz_define_result(h264_slice_result, h264_slice_header, h264_result);
+sz_define_result(h264_decoder_result, struct h264_decoder, h264_result);
+
+sz_no_discard h264_decoder_result h264_decoder_init(struct h264_decoder_config* cfg);
+void                              h264_decoder_destroy(struct h264_decoder* self);
 
 sz_no_discard h264_sps_result h264_parse_sps(sz_span data);
 sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_sequence_parameter_set sps_table[H264_MAX_SPS_COUNT]);
 
 sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data, struct h264_decoder* decoder, const u8 nal_unit_type, const u8 nal_ref_idc);
 
-h264_result h264_prepare_for_frame(usize payload_capacity, h264_frame_t* frame);
-h264_result h264_get_frame(struct h264_decoder* decoder, const struct rtp_packet* _Nonnull packet, h264_frame_t* frame);
+h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet);
