@@ -1,0 +1,4 @@
+H264 exploits two major forms of redundancy.
+
+Spatial redundancy: Similarities within the same picture      Intra prediction
+Temporal redundancy: Similarities between different pictures  Inter prediction

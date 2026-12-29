@@ -299,16 +299,27 @@ struct h264_decoder
     u16 frame_num;
     u16 idr_pic_id;
 
-    u8  picture_parameter_set_id;
-    u8  sequence_parameter_set_id;
-    u8  idr_pic_flag;
-    u8  bottom_field_flag;
-    u8  field_pic_flag;
-    u8  is_intra;
-    u8  is_reference;
-    u8  complementary_field_pair;
+    u8 picture_parameter_set_id;
+    u8 sequence_parameter_set_id;
+    u8 idr_pic_flag;
+    u8 bottom_field_flag;
+    u8 field_pic_flag;
+    u8 is_intra;
+    u8 is_reference;
+    u8 complementary_field_pair;
+    /* [0] = TopFieldOrderCnt and [1] = BottomFieldOrderCnt */
     i32 pic_order_cnt[2];
   } current_au;
+
+  struct h264_poc_state
+  {
+    i32  prev_pic_order_cnt_msb;
+    i32  prev_pic_order_cnt_lsb;
+    i32  max_pic_order_cnt_lsb;
+    bool prev_ref_has_mmco5;
+    bool prev_ref_bottom_field_flag;
+    bool prev_ref_top_field_order_cnt;
+  } h264_poc_state;
 
   bool b_is_prev_slice_hdr;
 
@@ -412,4 +423,4 @@ sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_seq
 
 sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data, struct h264_decoder* decoder, const u8 nal_unit_type, const u8 nal_ref_idc);
 
-h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet);
+sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet);

@@ -1,0 +1,56 @@
+I, P and B slices
+
+1. I-slice (Intra)
+
+An I-slice can be decoded without referencing any other picture.
+
+It doesn't need previously decoded reference images.
+
+2. P-slice (Predictive)
+
+A P-slice can use previously decoded reference pictures through a reference picture list called List 0 (L0).
+
+I_0 -> P_1 -> P_2 -> P_3
+
+when decoding P_1, the GPU needs access to I_0's reconstructed image.
+when decoding P_2, it needs P_1's reconstructed image.
+
+3. B-slice (Bi-predictive)
+
+A B-slice can use two reference picture lists, List 0 and List 1.
+
+Picture            I_0       B_1         B_2        P_3
+display position   0          1           2          3
+
+Suppose both B pictures depend on I_0 and P_3.
+
+The decoding order must be:
+
+Decode order         Picture            Required references
+0                     I_0                None
+1                     P_3                I_0
+2                     B_1                I_0,P_3
+3                     B_2                I_0,P_3
+
+
+slice_type               Meaning              Reference list available
+0, 5                     P                    L0
+1, 6                     B                    L0 and L1
+2, 7                     I                    None
+3, 8                    SP                    L0
+4, 9                    SI                    None
+
+- num_ref_idx_l0_active_minus1
+- num_ref_idx_l1_active_minus1
+- ref_pic_list_modification_flag_l0
+- ref_pic_list_modification_flag_l1
+
+nal_ref_idc == 0 -> Non-reference picture for VCL NAL units.
+nal_ref_idc != 0 -> Reference picture for VCL NAL units.
+
+Short-term vs long-term reference pictures
+
+Short-term is identified as `PicNum` and long-term is identified as `LongTermPicNum`
+short-term have Automatic sliding window eviction long-term don't
+sort-term have Explicit eviction through MMCO long-term don't
+both long-term and short-term is invalidated by IDR.

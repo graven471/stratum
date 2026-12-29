@@ -94,7 +94,7 @@ sz_no_discard static __always_inline h264_result h264_append_annexb_slice(sz_spa
    * before processing [ETH][IP][UDP][RTP][NAL Header][Slice Data]
    * after processing  [00000000000000001][NAL Header][Slice Data]
    */
-  const usize              annex_b_len = 3;
+  const usize              annex_b_len = 4;
   struct h264_access_unit* au          = &decoder->current_au;
 
   if(unlikely(au->bitstream_size + rtp_payload.len + annex_b_len > au->bitstream_capacity))
@@ -106,10 +106,11 @@ sz_no_discard static __always_inline h264_result h264_append_annexb_slice(sz_spa
   au->slice_offsets[au->slice_count++] = (u32)au->bitstream_size;
   u8* ptr                              = &au->bitstream[au->bitstream_size];
 
-  /*  00 00 01 | nal_header | rest */
+  /*  00 00 00 01 | nal_header | rest */
   ptr[0] = 0;
   ptr[1] = 0;
-  ptr[2] = 1;
+  ptr[2] = 0;
+  ptr[3] = 1;
   rte_memcpy(ptr + annex_b_len, rtp_payload.ptr, rtp_payload.len);
   au->bitstream_size += rtp_payload.len + annex_b_len;
 
@@ -1863,7 +1864,76 @@ static __always_inline void h264_finalize_access_unit(struct h264_decoder* decod
   au->bitstream_size            = 0;
 }
 
-h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet)
+static inline void h264_update_poc_state(struct h264_decoder* decoder, const h264_slice_header* curr_slice, const bool idr_pic_flag)
+{
+  /* (todo): put this in separate function h264_derive_poc and handle
+     h264_derive_poc_type_0, h264_derive_poc_type_1 and h264_derive_poc_type_3
+   */
+  if(!decoder->current_au.is_reference)
+    return;
+
+  struct h264_poc_state* poc = &decoder->h264_poc_state;
+
+  u32 pic_order_cnt_msb = 0;
+
+  /* (8-3) */
+  if(((i64)curr_slice->pic_order_cnt_lsb < poc->prev_pic_order_cnt_lsb)
+      && ((poc->prev_pic_order_cnt_lsb - curr_slice->pic_order_cnt_lsb) >= (poc->max_pic_order_cnt_lsb / (u32)2)))
+    pic_order_cnt_msb = poc->prev_pic_order_cnt_msb + poc->max_pic_order_cnt_lsb;
+
+  else if(((i64)curr_slice->pic_order_cnt_lsb > poc->prev_pic_order_cnt_lsb)
+          && ((curr_slice->pic_order_cnt_lsb - poc->prev_pic_order_cnt_lsb) > (poc->max_pic_order_cnt_lsb / (u32)2)))
+    pic_order_cnt_msb = poc->prev_pic_order_cnt_msb - poc->max_pic_order_cnt_lsb;
+
+  else
+    pic_order_cnt_msb = poc->prev_pic_order_cnt_msb;
+
+  i64 top_field_order_cnt = 1;
+
+  /* (8-4) */
+  if(!curr_slice->bottom_field_flag)
+    top_field_order_cnt = pic_order_cnt_msb + curr_slice->pic_order_cnt_lsb;
+
+  i64 bottom_field_order_cnt = 1;
+
+  /* (8-5) */
+  if(!curr_slice->field_pic_flag || curr_slice->bottom_field_flag)
+  {
+    if(!curr_slice->field_pic_flag)
+      bottom_field_order_cnt = top_field_order_cnt + curr_slice->delta_pic_order_cnt_bottom;
+    else
+      bottom_field_order_cnt = pic_order_cnt_msb + curr_slice->pic_order_cnt_lsb;
+  }
+
+  if(decoder->active_sps->pic_order_cnt_type == 0)
+  {
+    if(idr_pic_flag)
+    {
+      poc->prev_pic_order_cnt_lsb = 0;
+      poc->prev_pic_order_cnt_msb = 0;
+    }
+    else if(poc->prev_ref_has_mmco5)
+    {
+      if(!poc->prev_ref_bottom_field_flag)
+      {
+        poc->prev_pic_order_cnt_msb = 0;
+        poc->prev_pic_order_cnt_lsb = poc->prev_ref_top_field_order_cnt;
+      }
+      else
+      {
+        poc->prev_pic_order_cnt_lsb = 0;
+        poc->prev_pic_order_cnt_msb = 0;
+      } /* <- if prev_ref_bottom_field_flag  */
+    }
+    else
+    {
+      poc->prev_pic_order_cnt_msb = pic_order_cnt_msb;
+      poc->prev_pic_order_cnt_lsb = curr_slice->pic_order_cnt_lsb;
+    } /* <- else if has_mmco5 */
+  } /* <- pic_order_cnt_type == 0 */
+}
+
+sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet)
 {
   if(unlikely((packet->payload_type != RTP_PT_H264)))
     return SZ_H264_INVALID_SYNTAX;
@@ -1918,7 +1988,7 @@ h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct r
           if(decoder->b_is_prev_slice_hdr)
           {
             /* finalize old AU, begin processing of new and reset prev_slice_hdr we can submit to vulkan video here */
-            h264_finalize_access_unit(decoder);
+            // h264_finalize_access_unit(decoder, );
             decoder->b_is_prev_slice_hdr = false;
           }
           break;
@@ -1981,37 +2051,44 @@ h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct r
             return result.error;
 
           /* 7.4.1.2.4 Detection of the first VCL NAL unit of a primary coded picture */
-          if(decoder->b_is_prev_slice_hdr && is_new_picture(decoder, &slice.data, nal_ref_idc, idr_pic_flag))
+          if(is_new_picture(decoder, &slice.data, nal_ref_idc, idr_pic_flag))
           {
-            /* first VCL nal unit of a new picture */
-            const struct h264_access_unit*     au   = &decoder->current_au;
-            const struct h264_prev_slice_info* prev = &decoder->prev_slice_info;
+            if(decoder->b_is_prev_slice_hdr)
+            {
+              /* first VCL nal unit of a new picture */
+              const struct h264_access_unit*     au   = &decoder->current_au;
+              const struct h264_prev_slice_info* prev = &decoder->prev_slice_info;
 
-            /* temp dump */
-            fprintf(stderr,
-                "[H264][AU] RTP_TS=%u | frame_num=%u | SPS=%u | PPS=%u | "
-                "IDR=%u | idr_pic_id=%u | intra=%u | ref=%u | nal_ref_idc=%u | "
-                "slice_type=%u | slices=%u | bytes=%zu | "
-                "POC_type=%u | POC_lsb=%u | POC=[%d, %d] | "
-                "field=%u | bottom=%u | complementary=%u\n",
-                (unsigned)au->rtp_timestamp, (unsigned)au->frame_num, (unsigned)au->sequence_parameter_set_id,
-                (unsigned)au->picture_parameter_set_id, (unsigned)au->idr_pic_flag, (unsigned)au->idr_pic_id,
-                (unsigned)au->is_intra, (unsigned)au->is_reference, (unsigned)prev->nal_ref_idc,
-                (unsigned)(prev->slice_type), (unsigned)au->slice_count, au->bitstream_size, (unsigned)prev->pic_order_cnt_type,
-                (unsigned)prev->pic_order_cnt_lsb, (int)au->pic_order_cnt[0], (int)au->pic_order_cnt[1],
-                (unsigned)au->field_pic_flag, (unsigned)au->bottom_field_flag, (unsigned)au->complementary_field_pair);
+              /* temp dump */
+              fprintf(stderr,
+                  "[H264][AU] RTP_TS=%u | frame_num=%u | SPS=%u | PPS=%u | "
+                  "IDR=%u | idr_pic_id=%u | intra=%u | ref=%u | nal_ref_idc=%u | "
+                  "slice_type=%u | slices=%u | bytes=%zu | "
+                  "POC_type=%u | POC_lsb=%u | POC=[%d, %d] | "
+                  "field=%u | bottom=%u | complementary=%u\n",
+                  (unsigned)au->rtp_timestamp, (unsigned)au->frame_num, (unsigned)au->sequence_parameter_set_id,
+                  (unsigned)au->picture_parameter_set_id, (unsigned)au->idr_pic_flag, (unsigned)au->idr_pic_id,
+                  (unsigned)au->is_intra, (unsigned)au->is_reference, (unsigned)prev->nal_ref_idc,
+                  (unsigned)(prev->slice_type), (unsigned)au->slice_count, au->bitstream_size, (unsigned)prev->pic_order_cnt_type,
+                  (unsigned)prev->pic_order_cnt_lsb, (int)au->pic_order_cnt[0], (int)au->pic_order_cnt[1],
+                  (unsigned)au->field_pic_flag, (unsigned)au->bottom_field_flag, (unsigned)au->complementary_field_pair);
 
-            fprintf(stderr, "          slice_offsets = [");
+              fprintf(stderr, "          slice_offsets = [");
 
-            for(u32 i = 0; i < au->slice_count; ++i)
-              fprintf(stderr, "%s%u", i ? ", " : "", (unsigned)au->slice_offsets[i]);
+              for(u32 i = 0; i < au->slice_count; ++i)
+                fprintf(stderr, "%s%u", i ? ", " : "", (unsigned)au->slice_offsets[i]);
 
-            fprintf(stderr, "]\n");
+              fprintf(stderr, "]\n");
 
-            h264_finalize_access_unit(decoder);
-            decoder->b_is_prev_slice_hdr = false;
+              h264_finalize_access_unit(decoder);
+              /* (todo): h264_begin_access_unit() */
+              decoder->b_is_prev_slice_hdr = false;
+            }
+
+            h264_update_poc_state(decoder, &slice.data, idr_pic_flag);
           }
 
+          /* update the access unit */
           if(decoder->current_au.slice_count == 0)
           {
             struct h264_access_unit* au   = &decoder->current_au;
