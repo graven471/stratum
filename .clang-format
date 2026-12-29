@@ -35,7 +35,7 @@ BreakConstructorInitializers: BeforeComma
 PackConstructorInitializers: BinPack
 
 # Column and line limits
-ColumnLimit: 120
+ColumnLimit: 100
 Cpp11BracedListStyle: true
 IndentCaseLabels: true
 IndentWidth: 2

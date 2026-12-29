@@ -1,7 +1,5 @@
 #pragma once
 
-#include <stdint.h>
-
 #include "rtp/parser.h"
 #include "sz/arena.h"
 #include "sz/span.h"
@@ -144,6 +142,8 @@ struct h264_sequence_parameter_set
   i32             qp_bd_offset_y;
   i32             qp_bd_offset_c;
   u32             max_pic_order_cnt_lsb;
+  u32             max_frame_num;
+  i64             expected_delta_per_pic_order_cnt_cycle;
   struct h264_vui vui;
 };
 
@@ -260,6 +260,7 @@ typedef struct h264_slice_header
   u8                              ref_pic_list_modification_flag_l0; /* u(1) */
   u32                             modification_of_pic_nums_idc;      /* ue(v) */
   u8                              ref_pic_list_modification_flag_l1; /* u(1) */
+  bool                            has_mmco5;                         /* derived */
   struct h264_pred_weight_table   pred_weight_table;
   struct h264_dec_ref_pic_marking dec_ref_pic_marking;
 } h264_slice_header;
@@ -315,13 +316,14 @@ struct h264_decoder
   {
     i32  prev_pic_order_cnt_msb;
     i32  prev_pic_order_cnt_lsb;
-    i32  max_pic_order_cnt_lsb;
+    i32  prev_frame_num_offset;
+    i32  prev_ref_top_poc;
+    u32  prev_frame_num;
     bool prev_ref_has_mmco5;
+    bool prev_has_mmco5;
     bool prev_ref_bottom_field_flag;
     bool prev_ref_top_field_order_cnt;
   } h264_poc_state;
-
-  bool b_is_prev_slice_hdr;
 
   struct h264_prev_slice_info
   {
@@ -373,8 +375,8 @@ static inline const char* h264_result_str(h264_result r)
 {
   switch(r)
   {
-#define C(x)                                                                                                           \
-  case x:                                                                                                              \
+#define C(x)                                                                                       \
+  case x:                                                                                          \
     return #x;
     C(SZ_H264_UNSET)
     C(SZ_H264_OK)
@@ -419,8 +421,12 @@ sz_no_discard h264_decoder_result h264_decoder_init(struct h264_decoder_config* 
 void                              h264_decoder_destroy(struct h264_decoder* self);
 
 sz_no_discard h264_sps_result h264_parse_sps(sz_span data);
-sz_no_discard h264_pps_result h264_parse_pps(sz_span data, const struct h264_sequence_parameter_set sps_table[H264_MAX_SPS_COUNT]);
+sz_no_discard h264_pps_result h264_parse_pps(sz_span data,
+    const struct h264_sequence_parameter_set         sps_table[H264_MAX_SPS_COUNT]);
 
-sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data, struct h264_decoder* decoder, const u8 nal_unit_type, const u8 nal_ref_idc);
+sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
+    struct h264_decoder*                                        decoder,
+    const u8                                                    nal_unit_type,
+    const u8                                                    nal_ref_idc);
 
 sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet);

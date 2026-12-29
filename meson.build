@@ -45,6 +45,7 @@ c_sources = files(
   'source/gpu/lumen.c',
   'source/gpu/volk_impl.c',
   'source/h264/h264.c',
+  'source/h264/h264_poc.c',
   'source/io_uring/ring_init.c',
   'source/io_uring/ring_ops.c',
   'source/main.c',
