@@ -43,6 +43,7 @@ c_sources = files(
   'source/dpdk/dpdk.c',
   'source/dpdk/nexus_runtime.c',
   'source/gpu/lumen.c',
+  'source/gpu/lumen_mm.c',
   'source/gpu/volk_impl.c',
   'source/h264/h264.c',
   'source/h264/h264_poc.c',

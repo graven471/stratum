@@ -2078,7 +2078,7 @@ sz_no_discard static inline struct h264_poc_result h264_derive_poc_type1(const s
   return (struct h264_poc_result){
       .pic_order_cnt[0]  = (i32)pic_order_cnt[0],
       .pic_order_cnt[1]  = (i32)pic_order_cnt[1],
-      .frame_num_offset  = frame_num_offset,
+      .frame_num_offset  = (i32)frame_num_offset,
       .pic_order_cnt_msb = 0,
   };
 }
@@ -2191,7 +2191,7 @@ static inline void h264_update_poc_state(struct h264_decoder* decoder,
   decoder->current_au.pic_order_cnt[0] = poc_res.pic_order_cnt[0];
   decoder->current_au.pic_order_cnt[1] = poc_res.pic_order_cnt[1];
 
-  /* reference picture */
+  /* reference picture only */
   if(nal_ref_idc != 0)
   {
     poc->prev_pic_order_cnt_msb     = poc_res.pic_order_cnt_msb;
@@ -2326,7 +2326,6 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
           /* 7.4.1.2.4 Detection of the first VCL NAL unit of a primary coded picture */
           if(decoder->current_au.slice_count > 0 && is_new_picture(decoder, &slice.data, nal_ref_idc, idr_pic_flag))
           {
-
             /* first VCL nal unit of a new picture */
             const struct h264_access_unit*     au   = &decoder->current_au;
             const struct h264_prev_slice_info* prev = &decoder->prev_slice_info;
@@ -2356,7 +2355,6 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
             h264_finalize_access_unit(decoder);
             h264_update_poc_state(decoder, &slice.data, nal_ref_idc, idr_pic_flag);
             /* (todo): h264_begin_access_unit() */
-            // decoder->b_is_prev_slice_hdr = false;
           }
 
           /* update the access unit */

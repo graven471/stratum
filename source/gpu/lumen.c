@@ -122,7 +122,8 @@ static inline struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus, 
 
     for(u32 q = 0; q < queue_count; ++q)
     {
-      if((queue_props[q].queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) && !(queue_props[q].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+      if((queue_props[q].queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)
+          && !(queue_props[q].queueFlags & VK_QUEUE_GRAPHICS_BIT))
       {
         candiates[idx].score += 200;
         candiates[idx].decode_queue_idx             = q;
@@ -136,7 +137,8 @@ static inline struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus, 
         candiates[idx].b_has_dedicated_decode_queue = false;
       }
 
-      if(!(queue_props[q].queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) && (queue_props[q].queueFlags & VK_QUEUE_GRAPHICS_BIT))
+      if(!(queue_props[q].queueFlags & VK_QUEUE_VIDEO_DECODE_BIT_KHR)
+          && (queue_props[q].queueFlags & VK_QUEUE_GRAPHICS_BIT))
       {
         candiates[idx].score += 200;
         candiates[idx].graphics_queue_idx     = q;
@@ -168,10 +170,11 @@ static inline struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus, 
   return selected;
 }
 
-static VKAPI_ATTR VkBool32 VKAPI_CALL debug_utils_callback([[maybe_unused]] VkDebugUtilsMessageSeverityFlagBitsEXT msg_severity,
-    [[maybe_unused]] VkDebugUtilsMessageTypeFlagsEXT msg_type,
-    const VkDebugUtilsMessengerCallbackDataEXT*      callback_data,
-    [[maybe_unused]] void*                           user_data)
+static VKAPI_ATTR VkBool32 VKAPI_CALL debug_utils_callback(
+    [[maybe_unused]] VkDebugUtilsMessageSeverityFlagBitsEXT msg_severity,
+    [[maybe_unused]] VkDebugUtilsMessageTypeFlagsEXT        msg_type,
+    const VkDebugUtilsMessengerCallbackDataEXT*             callback_data,
+    [[maybe_unused]] void*                                  user_data)
 {
   printf("[VK] %s\n", callback_data->pMessage);
   return VK_FALSE;
@@ -277,18 +280,19 @@ sz_no_discard struct lumen_context* lumen_init()
   u32                            queue_count = 0;
 
   queue_infos[queue_count++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-      .queueCount                                               = 1,
-      .queueFamilyIndex                                         = selected_gpu.decode_queue_idx,
-      .pQueuePriorities                                         = &queue_priorities};
+      .queueCount       = 1,
+      .queueFamilyIndex = selected_gpu.decode_queue_idx,
+      .pQueuePriorities = &queue_priorities};
 
   if(selected_gpu.b_has_graphics_support && selected_gpu.decode_queue_idx != selected_gpu.graphics_queue_idx)
     queue_infos[queue_count++] = (VkDeviceQueueCreateInfo){.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-        .queueCount                                               = 1,
-        .queueFamilyIndex                                         = selected_gpu.graphics_queue_idx,
-        .pQueuePriorities                                         = &queue_priorities};
+        .queueCount       = 1,
+        .queueFamilyIndex = selected_gpu.graphics_queue_idx,
+        .pQueuePriorities = &queue_priorities};
 
-  const char* device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME,
-      VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME, VK_KHR_VIDEO_QUEUE_EXTENSION_NAME};
+  const char* device_extensions[] = {VK_KHR_SWAPCHAIN_EXTENSION_NAME,
+      VK_KHR_VIDEO_DECODE_H264_EXTENSION_NAME, VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME,
+      VK_KHR_VIDEO_QUEUE_EXTENSION_NAME, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME};
 
   VkPhysicalDeviceVulkan13Features features13 = {
       .sType            = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
@@ -313,6 +317,41 @@ sz_no_discard struct lumen_context* lumen_init()
   VK_CHECK(vkCreateDevice(selected_gpu.device, &device_info, nullptr, &self->device));
 
   volkLoadDevice(self->device);
+
+  /* get external mem properties */
+  VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+
+  VkPhysicalDeviceProperties2 props2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &host_props};
+
+  vkGetPhysicalDeviceProperties2(self->gpu, &props2);
+
+  fprintf(stderr, "MIN_ALIGN = %zu\n", host_props.minImportedHostPointerAlignment);
+
+  self->host_props = host_props;
+  self->props2     = props2;
+
+  VkPhysicalDeviceMemoryProperties mem_props;
+  vkGetPhysicalDeviceMemoryProperties(self->gpu, &mem_props);
+
+  self->mem_props = mem_props;
+
+  bool found = false;
+
+  constexpr VkMemoryPropertyFlags wanted = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+  for(usize i = 0; i < mem_props.memoryTypeCount; ++i)
+  {
+    if((mem_props.memoryTypes[i].propertyFlags & wanted) != wanted)
+      continue;
+
+    found = true;
+    break;
+  }
+
+  if(!found)
+    LOG_FATAL("required memory type is not available");
 
   vkGetDeviceQueue(self->device, selected_gpu.decode_queue_idx, 0, &self->decode_queue);
 
@@ -374,7 +413,8 @@ sz_no_discard struct lumen_context* lumen_init()
   VK_CHECK(vkCreateVideoSessionKHR(self->device, &session_create_info, nullptr, &self->video_session));
 
   u32 video_session_mem_req_count = 0;
-  VK_CHECK(vkGetVideoSessionMemoryRequirementsKHR(self->device, self->video_session, &video_session_mem_req_count, nullptr));
+  VK_CHECK(vkGetVideoSessionMemoryRequirementsKHR(
+      self->device, self->video_session, &video_session_mem_req_count, nullptr));
 
   VkVideoSessionMemoryRequirementsKHR mem_requirements[video_session_mem_req_count];
   memset(mem_requirements, 0, sizeof(mem_requirements));
@@ -382,7 +422,8 @@ sz_no_discard struct lumen_context* lumen_init()
   for(u32 i = 0; i < video_session_mem_req_count; ++i)
     mem_requirements[i].sType = VK_STRUCTURE_TYPE_VIDEO_SESSION_MEMORY_REQUIREMENTS_KHR;
 
-  VK_CHECK(vkGetVideoSessionMemoryRequirementsKHR(self->device, self->video_session, &video_session_mem_req_count, mem_requirements));
+  VK_CHECK(vkGetVideoSessionMemoryRequirementsKHR(
+      self->device, self->video_session, &video_session_mem_req_count, mem_requirements));
 
   //======================= bind memory for session =====================
   VkBindVideoSessionMemoryInfoKHR decode_session_bind_memory[MAX_BOUND_MEMORY];
@@ -402,15 +443,16 @@ sz_no_discard struct lumen_context* lumen_init()
 
     VK_CHECK(vkAllocateMemory(self->device, &mem_info, nullptr, &self->memory_bound[mem_idx]));
 
-    decode_session_bind_memory[mem_idx].sType           = VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR;
-    decode_session_bind_memory[mem_idx].memory          = self->memory_bound[mem_idx];
-    decode_session_bind_memory[mem_idx].memorySize      = mem_requirements[mem_idx].memoryRequirements.size;
+    decode_session_bind_memory[mem_idx].sType = VK_STRUCTURE_TYPE_BIND_VIDEO_SESSION_MEMORY_INFO_KHR;
+    decode_session_bind_memory[mem_idx].memory = self->memory_bound[mem_idx];
+    decode_session_bind_memory[mem_idx].memorySize = mem_requirements[mem_idx].memoryRequirements.size;
     decode_session_bind_memory[mem_idx].memoryOffset    = 0;
     decode_session_bind_memory[mem_idx].memoryBindIndex = mem_requirements[mem_idx].memoryBindIndex;
     decode_session_bind_memory[mem_idx].pNext           = NULL;
   }
 
-  VK_CHECK(vkBindVideoSessionMemoryKHR(self->device, self->video_session, video_session_mem_req_count, decode_session_bind_memory));
+  VK_CHECK(vkBindVideoSessionMemoryKHR(
+      self->device, self->video_session, video_session_mem_req_count, decode_session_bind_memory));
 
   self->memory_bound_size = video_session_mem_req_count;
 

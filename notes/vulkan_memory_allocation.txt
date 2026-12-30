@@ -1,0 +1,59 @@
+what I want is that map my bitstreams pointer into VkBuffer so I don't have to memcpy again
+
+bistreams is allocated using mmap so its naturally page aligned it uses huge pages and prefault
+
+Dram
+_________________________________ 0x1000
+|                               |
+|        bitstreams             |
+|        4mb                    |
+|                               |
+|_______________________________|
+
+Now we want a Vulkan Memory which will be HOST_VISIBLE so that I can read from 0x1000 directly while CPU writes
+it we can also use HOST_COHERENT_BIT so that we don't to flush and unflush manually each time we write
+
+so the idea is we have a buffer in Dram and we back a VulkanBuffer with HOST_VISIBLE and HOST_COHERENT
+we get packet in rte_mbuf we strip Ethernet, IP, UDP and RTP then we copy 00 00 00 01 NAL_HEADER SLICE into
+bitstreams arena and VulkanBuffer can see those resources directly instead of doing memcpy again from bitstreams
+into VkBuffer
+
+But there is one question what if latest write is in cache or write buffer how will Vulkan see it It can't access
+CPU cache or write buffer the write needs to be flushed in Main memory and since I am pretty sure that bitstreams
+would be using WB (Write back) memory type the processor is allowed to cache the writes, it can latest write in
+write buffer for arbitrary amount of time.
+
+AMD APM volume 2 chapter 7 describes WB as:
+
+Writeback (WB)—Reads from WB memory are cacheable and allocate cache lines on a read miss.
+Cache lines can be allocated in the shared, exclusive, or modified states. Reads from WB memory
+can be speculative.
+
+All writes that hit in the cache update the cache line and place the cache line in the modified state.
+Writes that miss the cache allocate a new cache line and place the cache line in the modified state.
+Writes to main memory only take place during writeback operations. Write buffering of WB
+memory is allowed.
+
+ohh Vulkan already this for us (Rare)
+
+Vulkan explicitly provides Host Write Ordering Guarantees.
+
+Queue submission establishes a memory dependency between prior host operations and subsequent GPU execution,
+covering host writes available to the host memory domain.
+
+DEVICE_LOCAL: Memory local to the device.
+HOST_VISIBLE: Allows the host CPU to map the allocation through vkMapMemory().
+HOST_CACHED: Host accesses use cached memory.
+
+VkMemoryHeap: Where does the memory come from and how much exists?
+VkMemoryType: What properties can the allocation have?
+memoryTypeBits: Which memory types can this resource use?
+memoryTypeIndex: Which compatible memory type did I choose?
+
+
+VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME is the extension we can use
+
+The idea is simple CPU uses bitstreams pointer to write data and GPU maps VkBuffer at that address to read
+
+CPU -> au->bitstream
+GPU -> VkBuffer

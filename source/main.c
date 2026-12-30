@@ -35,9 +35,11 @@
 #include <sys/queue.h>
 #include <sys/types.h>
 #include <unistd.h>
+#include <external/volk.h>
 
 #include "dpdk/dpdk.h"
 
+#include "gpu/lumen_mm.h"
 #include "h264/h264.h"
 #include "io_uring/ring_init.h"
 #include "rtp/parser.h"
@@ -91,18 +93,19 @@ int main(int argc, char** argv)
     rte_exit(EXIT_FAILURE, "Eal Initialization failed: %s\n", rte_strerror(-retval));
 
   // create a rx pool
-  struct rte_mempool* rx_pool = rte_pktmbuf_pool_create("RX_POOL", 8192, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
+  struct rte_mempool* rx_pool =
+      rte_pktmbuf_pool_create("RX_POOL", 8192, 256, 0, RTE_MBUF_DEFAULT_BUF_SIZE, rte_socket_id());
 
   if(rx_pool == nullptr)
     rte_exit(EXIT_FAILURE, "failed to create rx pool error: %s\n", rte_strerror(rte_errno));
 
   struct dpdk_port_config config = {.tx_flags = TX_OFFLOAD_IPV4_CKSUM | TX_OFFLOAD_TCP_CKSUM | TX_OFFLOAD_UDP_CKSUM,
-      .rx_flags                               = RX_OFFLOAD_VLAN_STRIP | RX_OFFLOAD_IPV4_CKSUM,
-      .nb_rx_queues                           = 1,
-      .nb_tx_queues                           = 1,
-      .nb_rx_descriptors                      = 128,
-      .nb_tx_descriptors                      = 128,
-      .rx_mempool                             = rx_pool};
+      .rx_flags          = RX_OFFLOAD_VLAN_STRIP | RX_OFFLOAD_IPV4_CKSUM,
+      .nb_rx_queues      = 1,
+      .nb_tx_queues      = 1,
+      .nb_rx_descriptors = 128,
+      .nb_tx_descriptors = 128,
+      .rx_mempool        = rx_pool};
 
   retval = configure_port(&config);
   if(retval != 0)
@@ -125,6 +128,21 @@ int main(int argc, char** argv)
       }};
 
   struct h264_decoder decoder = sz_unwrap(h264_decoder_init(&dec_cfg));
+
+  struct lumen_buffer buffer      = {};
+  VkBufferCreateInfo  buffer_info = {
+      .sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .size        = decoder.bitstream_arena.capacity,
+      .usage       = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+  };
+
+  if(lumen_mm_buffer_import_host(lumen, &buffer, &buffer_info, decoder.bitstream_arena.base,
+         decoder.bitstream_arena.capacity))
+  {
+    fprintf(stderr, "host import buffer created\n");
+    lumen_mm_buffer_destroy(lumen, &buffer);
+  }
 
   constexpr u16 nb_pkts = 32;
   /*
@@ -186,9 +204,9 @@ int main(int argc, char** argv)
       if(rte_be_to_cpu_16(udp->dst_port) != 9000)
         continue;
 
-      const uint8_t* rtp_data =
-          rte_pktmbuf_mtod(pkt, const uint8_t*) + sizeof(struct rte_ether_hdr) + ip->ihl * 4 + sizeof(struct rte_udp_hdr);
-      const u16 rtp_len = rte_be_to_cpu_16(udp->dgram_len) - sizeof(struct rte_udp_hdr);
+      const uint8_t* rtp_data = rte_pktmbuf_mtod(pkt, const uint8_t*) + sizeof(struct rte_ether_hdr)
+                                + ip->ihl * 4 + sizeof(struct rte_udp_hdr);
+      const u16      rtp_len  = rte_be_to_cpu_16(udp->dgram_len) - sizeof(struct rte_udp_hdr);
 
       sz_span rtp_span = sz_span_make(rtp_data, rtp_len);
 
@@ -200,12 +218,12 @@ int main(int argc, char** argv)
       //   printf("missing packet prev = %u, expected = %u, got = %u\n", out_of_order_test.prev_seq_num,
       //       out_of_order_test.expected, rtp_pkt.sequence_number);
 
-      const h264_result frame_result = h264_process_rtp_packet(&decoder, &rtp_pkt);
+      const h264_result result = h264_process_rtp_packet(&decoder, &rtp_pkt);
 
-      if(unlikely(frame_result != SZ_H264_OK))
+      if(unlikely(result != SZ_H264_OK))
       {
 #ifdef DEBUG_BUILD
-        RTE_LOG(ERR, USER1, "failed to get frame error %s\n", h264_result_str(frame_result));
+        RTE_LOG(ERR, USER1, "failed to get frame error %s\n", h264_result_str(result));
 #endif
         continue;
       }

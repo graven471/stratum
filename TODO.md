@@ -3,9 +3,10 @@
 - [x] §7.4.1.2.3 - NAL unit ordering and access unit boundaries.
 - [x] §7.4.1.2.4 — Detection of the first VCL NAL unit of a primary coded picture.
 - [ ] §7.4.1.2 — picture assembly.
-- [ ] §7.4.1.5 — Association and ordering of VCL NAL units within pictures.
+- [x] §7.4.1.5 — Association and ordering of VCL NAL units within pictures.
 - [ ] RFC 6184 §5.1 for marker-bit and timestamp semantics.
 - [ ] Complete sz_string and then write sz_str.
 - [ ] Rewrite rtp parser using sz_byte_reader and sz_result.
 - [ ] Rewrite Arena allocator using sz_result and sz_span add proof checks as much as possible in C.
 - [x] Use lumne_ prefix for vulkan video.
+- [ ] map bitstream pointer to vulkan buffer avoid copying
