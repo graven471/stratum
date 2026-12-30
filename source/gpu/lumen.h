@@ -7,6 +7,7 @@
 #include <external/volk.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <vulkan/vulkan_core.h>
 
 #define VK_CHECK(x)                                                                                \
   do                                                                                               \
@@ -32,13 +33,24 @@ typedef struct lumen_context
   VkPhysicalDeviceProperties2                     props2;
   VkPhysicalDeviceExternalMemoryHostPropertiesEXT host_props;
   VkPhysicalDeviceMemoryProperties                mem_props;
-  VkQueue                                         graphics_queue;
-  VkQueue                                         decode_queue;
-  VkVideoSessionKHR                               video_session;
-  bool                                            shared;
-  u32                                             memory_bound_size;
-  VkDeviceMemory                                  memory_bound[VK_MAX_BOUND_MEMORY];
+
+  struct lumen_video_profile
+  {
+    VkVideoProfileInfoKHR            profile;
+    VkVideoDecodeH264ProfileInfoKHR  h264_profile;
+    VkVideoCapabilitiesKHR           capabilities;
+    VkVideoDecodeCapabilitiesKHR     decode_caps;
+    VkVideoDecodeH264CapabilitiesKHR h264_caps;
+  } lumen_video_profile;
+
+  VkQueue           graphics_queue;
+  VkQueue           decode_queue;
+  VkVideoSessionKHR video_session;
+  bool              shared;
+  u32               memory_bound_size;
+  VkDeviceMemory    memory_bound[VK_MAX_BOUND_MEMORY];
 } lumen_context;
+
 
 sz_no_discard struct lumen_context* lumen_init();
 

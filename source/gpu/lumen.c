@@ -27,7 +27,42 @@ struct gpu_candidate
   bool                       b_has_graphics_support;
 };
 
-static inline struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus, u32 gpu_count)
+static inline void fill_lumen_video_profile(struct lumen_context* ctx)
+{
+  struct lumen_video_profile* lumen_profile = &ctx->lumen_video_profile;
+
+  lumen_profile->h264_caps = (VkVideoDecodeH264CapabilitiesKHR){
+      .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
+  };
+
+  lumen_profile->decode_caps = (VkVideoDecodeCapabilitiesKHR){
+      .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
+      .pNext = &lumen_profile->h264_caps,
+  };
+
+  lumen_profile->capabilities = (VkVideoCapabilitiesKHR){
+      .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
+      .pNext = &lumen_profile->decode_caps,
+  };
+
+  lumen_profile->h264_profile = (VkVideoDecodeH264ProfileInfoKHR){
+      .sType         = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
+      .stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_HIGH,
+  };
+
+  lumen_profile->profile = (VkVideoProfileInfoKHR){
+      .sType               = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
+      .pNext               = &lumen_profile->h264_profile,
+      .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
+      .chromaSubsampling   = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
+      .lumaBitDepth        = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
+      .chromaBitDepth      = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
+  };
+}
+
+static inline struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus,
+    u32                                                                   gpu_count,
+    struct lumen_video_profile*                                           video_profile)
 {
   struct gpu_candidate candiates[gpu_count] = {};
 
@@ -57,35 +92,9 @@ static inline struct gpu_candidate select_preferred_gpu(VkPhysicalDevice* gpus, 
 
     VK_CHECK(vkEnumerateDeviceExtensionProperties(gpu, nullptr, &ext_count, extension_props));
 
-    VkVideoDecodeH264CapabilitiesKHR h264_caps = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
-    };
 
-    VkVideoDecodeCapabilitiesKHR decode_caps = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-        .pNext = &h264_caps,
-    };
-
-    VkVideoCapabilitiesKHR capabilities = {
-        .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
-        .pNext = &decode_caps,
-    };
-
-    VkVideoDecodeH264ProfileInfoKHR h264_profile = {
-        .sType         = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
-        .stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_HIGH,
-    };
-
-    VkVideoProfileInfoKHR profile = {
-        .sType               = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
-        .pNext               = &h264_profile,
-        .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
-        .chromaSubsampling   = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
-        .lumaBitDepth        = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
-        .chromaBitDepth      = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
-    };
-
-    VkResult result = vkGetPhysicalDeviceVideoCapabilitiesKHR(gpu, &profile, &capabilities);
+    VkResult result = vkGetPhysicalDeviceVideoCapabilitiesKHR(
+        gpu, &video_profile->profile, &video_profile->capabilities);
 
     if(result == VK_SUCCESS)
       candiates[idx].score += 300;
@@ -266,11 +275,16 @@ sz_no_discard struct lumen_context* lumen_init()
   VkPhysicalDevice physical_devices[physical_device_count];
   VK_CHECK(vkEnumeratePhysicalDevices(instance, &physical_device_count, physical_devices));
 
-  struct gpu_candidate selected_gpu = select_preferred_gpu(physical_devices, physical_device_count);
+  /* fill the video profile for query */
+  fill_lumen_video_profile(self);
+
+  struct gpu_candidate selected_gpu =
+      select_preferred_gpu(physical_devices, physical_device_count, &self->lumen_video_profile);
 
 #ifdef DEBUG_BUILD
   printf("selected GPU = (%s)\n", selected_gpu.props.deviceName);
 #endif
+
 
   self->gpu = selected_gpu.device;
 
@@ -367,47 +381,22 @@ sz_no_discard struct lumen_context* lumen_init()
   }
 
   // ======================== creating session for H264 =====================
-  VkVideoDecodeH264CapabilitiesKHR h264_caps = {
-      .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_CAPABILITIES_KHR,
-  };
+  struct lumen_video_profile* video_profile = &self->lumen_video_profile;
 
-  VkVideoDecodeCapabilitiesKHR decode_caps = {
-      .sType = VK_STRUCTURE_TYPE_VIDEO_DECODE_CAPABILITIES_KHR,
-      .pNext = &h264_caps,
-  };
-
-  VkVideoCapabilitiesKHR capabilities = {
-      .sType = VK_STRUCTURE_TYPE_VIDEO_CAPABILITIES_KHR,
-      .pNext = &decode_caps,
-  };
-
-  VkVideoDecodeH264ProfileInfoKHR h264_profile = {
-      .sType         = VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PROFILE_INFO_KHR,
-      .stdProfileIdc = STD_VIDEO_H264_PROFILE_IDC_HIGH,
-  };
-
-  VkVideoProfileInfoKHR profile = {
-      .sType               = VK_STRUCTURE_TYPE_VIDEO_PROFILE_INFO_KHR,
-      .pNext               = &h264_profile,
-      .videoCodecOperation = VK_VIDEO_CODEC_OPERATION_DECODE_H264_BIT_KHR,
-      .chromaSubsampling   = VK_VIDEO_CHROMA_SUBSAMPLING_420_BIT_KHR,
-      .lumaBitDepth        = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
-      .chromaBitDepth      = VK_VIDEO_COMPONENT_BIT_DEPTH_8_BIT_KHR,
-  };
-
-  VK_CHECK(vkGetPhysicalDeviceVideoCapabilitiesKHR(self->gpu, &profile, &capabilities));
+  VK_CHECK(vkGetPhysicalDeviceVideoCapabilitiesKHR(
+      self->gpu, &video_profile->profile, &video_profile->capabilities));
 
   VkVideoSessionCreateInfoKHR session_create_info = {
       .sType                      = VK_STRUCTURE_TYPE_VIDEO_SESSION_CREATE_INFO_KHR,
       .maxCodedExtent             = (VkExtent2D){.width = 1920, .height = 1080},
-      .maxDpbSlots                = capabilities.maxDpbSlots,
-      .maxActiveReferencePictures = capabilities.maxActiveReferencePictures,
+      .maxDpbSlots                = video_profile->capabilities.maxDpbSlots,
+      .maxActiveReferencePictures = video_profile->capabilities.maxActiveReferencePictures,
       .queueFamilyIndex           = selected_gpu.decode_queue_idx,
       /* image format of the decoded output */
       .pictureFormat          = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
       .referencePictureFormat = VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
-      .pStdHeaderVersion      = &capabilities.stdHeaderVersion,
-      .pVideoProfile          = &profile,
+      .pStdHeaderVersion      = &video_profile->capabilities.stdHeaderVersion,
+      .pVideoProfile          = &video_profile->profile,
   };
 
   VK_CHECK(vkCreateVideoSessionKHR(self->device, &session_create_info, nullptr, &self->video_session));

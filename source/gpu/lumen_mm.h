@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lumen.h"
+#include "sz/arena.h"
 #include <stdint.h>
 #include <external/volk.h>
 #include <vulkan/vulkan_core.h>
@@ -34,9 +35,8 @@ sz_no_discard bool lumen_mm_buffer_import_host(struct lumen_context* ctx,
     void*                                                            host_ptr,
     VkDeviceSize                                                     host_capacity);
 
-sz_no_discard bool static inline lumen_mm_video_bitstream_create()
-{
-  return false;
-}
+sz_no_discard bool lumen_video_bitstream_create(struct lumen_context* ctx,
+    struct lumen_buffer*                                              buffer,
+    const struct sz_arena*                                            arena);
 
 void lumen_mm_buffer_destroy(const struct lumen_context* ctx, struct lumen_buffer* buffer);

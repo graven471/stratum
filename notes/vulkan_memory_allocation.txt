@@ -57,3 +57,15 @@ The idea is simple CPU uses bitstreams pointer to write data and GPU maps VkBuff
 
 CPU -> au->bitstream
 GPU -> VkBuffer
+
+Internally its the same physical frame CPU uses its own virtual address translation to access that and GPU
+uses its own virtual address and all to access that.
+
+the spec even says
+"Implementations are allowed to return the same address but it is not required. Some implementations might return a different virtual mapping of the allocation, although the same physical pages will be used."
+
+void* host_ptr        CPU access to our existing allocation
+VkDeviceMemory        Vulkan representation of a memory allocation
+VkBuffer              Vulkan resource describing a usable range of bytes
+
+Memory contents for the host memory become poison on import, and are left poison after the VkDeviceMemory has been destroyed.

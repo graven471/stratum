@@ -8,7 +8,7 @@
 #endif
 
 sz_no_discard u32 lumen_mm_find_memory_type(struct lumen_context* ctx,
-    u32                                                           compaitable_types,
+    u32                                                           compatible_types,
     VkMemoryPropertyFlags                                         required,
     VkMemoryPropertyFlags                                         preferred)
 {
@@ -19,14 +19,14 @@ sz_no_discard u32 lumen_mm_find_memory_type(struct lumen_context* ctx,
   for(u32 i = 0; i < mprops.memoryTypeCount; ++i)
   {
     VkMemoryPropertyFlags flags = mprops.memoryTypes[i].propertyFlags;
-    if((compaitable_types & (1U << i)) && (flags & wanted) == wanted)
+    if((compatible_types & (1U << i)) && (flags & wanted) == wanted)
       return i;
   }
 
   for(u32 i = 0; i < mprops.memoryTypeCount; ++i)
   {
     VkMemoryPropertyFlags flags = mprops.memoryTypes[i].propertyFlags;
-    if((compaitable_types & (1U << i)) && (flags & required) == required)
+    if((compatible_types & (1U << i)) && (flags & required) == required)
       return i;
   }
 
@@ -149,6 +149,31 @@ destroy_buffer:
   vkDestroyBuffer(device, buffer->handle, nullptr);
   *buffer = (struct lumen_buffer){0};
   return false;
+}
+
+sz_no_discard bool lumen_video_bitstream_create(struct lumen_context* ctx,
+    struct lumen_buffer*                                              buffer,
+    const struct sz_arena*                                            arena)
+{
+  VkVideoProfileListInfoKHR profile_list = {
+      .sType        = VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR,
+      .profileCount = 1,
+      .pProfiles    = &ctx->lumen_video_profile.profile,
+  };
+
+  VkBufferCreateInfo buffer_create_info = {
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      /* (fixme): investigate vkGetDeviceBufferMemoryRequirements */
+      .size        = (VkDeviceSize)arena->capacity - 256,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+      .usage       = VK_BUFFER_USAGE_VIDEO_DECODE_SRC_BIT_KHR,
+      .pNext       = &profile_list,
+  };
+
+  if(!lumen_mm_buffer_import_host(ctx, buffer, &buffer_create_info, arena->base, (VkDeviceSize)arena->capacity))
+    return false;
+
+  return true;
 }
 
 void lumen_mm_buffer_destroy(const struct lumen_context* ctx, struct lumen_buffer* buffer)

@@ -129,19 +129,11 @@ int main(int argc, char** argv)
 
   struct h264_decoder decoder = sz_unwrap(h264_decoder_init(&dec_cfg));
 
-  struct lumen_buffer buffer      = {};
-  VkBufferCreateInfo  buffer_info = {
-      .sType       = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
-      .size        = decoder.bitstream_arena.capacity,
-      .usage       = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-  };
-
-  if(lumen_mm_buffer_import_host(lumen, &buffer, &buffer_info, decoder.bitstream_arena.base,
-         decoder.bitstream_arena.capacity))
+  struct lumen_buffer video_buffer = {};
+  if(!lumen_video_bitstream_create(lumen, &video_buffer, &decoder.bitstream_arena))
   {
-    fprintf(stderr, "host import buffer created\n");
-    lumen_mm_buffer_destroy(lumen, &buffer);
+    fprintf(stderr, "failed to create bitstream buffer\n");
+    return -1;
   }
 
   constexpr u16 nb_pkts = 32;
@@ -199,7 +191,7 @@ int main(int argc, char** argv)
         continue;
 
       // L4
-      const struct rte_udp_hdr* udp = (struct rte_udp_hdr*)((uint8_t*)ip + ip->ihl * 4);
+      const struct rte_udp_hdr* udp = (struct rte_udp_hdr*)((uint8_t*)ip + (ptrdiff_t)ip->ihl * 4);
 
       if(rte_be_to_cpu_16(udp->dst_port) != 9000)
         continue;
@@ -234,13 +226,11 @@ int main(int argc, char** argv)
       out_of_order_test.prev_seq_num = rtp_pkt.sequence_number;
       seq_add(out_of_order_test.prev_seq_num, 1, &out_of_order_test.expected);
 
-      // rte_pktmbuf_dump(stdout, pkt, pkt->pkt_len);
-      // fflush(stdout);
-
       rte_pktmbuf_free(rx_pkts[i]);
     }
   }
 
+  lumen_mm_buffer_destroy(lumen, &video_buffer);
   h264_decoder_destroy(&decoder);
   rte_mempool_free(rx_pool);
   lumen_destroy(lumen);
