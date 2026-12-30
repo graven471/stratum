@@ -81,10 +81,11 @@ sz_no_discard h264_decoder_result h264_decoder_init(struct h264_decoder_config* 
       (1U << 15) * sizeof *decoder.current_au.slice_offsets, sizeof *decoder.current_au.slice_offsets);
 
   decoder.current_au.bitstream =
-      sz_arena_alloc(&decoder.bitstream_arena, (1U << 22), sizeof *decoder.current_au.bitstream);
+      sz_arena_alloc(&decoder.bitstream_arena, (1U << 22) - 256, sizeof *decoder.current_au.bitstream);
 
-  decoder.current_au.bitstream_capacity = 1U << 22;  // 4 MiB
-  decoder.current_au.slice_capacity     = 1U << 15;  // 32,768 entries
+  /* (fixme): remove this -256 after fixing vulkan host allocation */
+  decoder.current_au.bitstream_capacity = (1U << 22) - 256;  // 4 MiB
+  decoder.current_au.slice_capacity     = 1U << 15;          // 32,768 entries
 
   return sz_ok(h264_decoder_result, decoder);
 }
@@ -480,7 +481,7 @@ static inline usize nal_to_rbsp_scalar(u8* dst, const u8* src, usize len)
   {
     if(zeros == 0x02 && src[i] == 0x03 && i < (len - 1) && src[i + 1] <= 0x03)
     {
-      __builtin_memcpy(dst, src, i);
+      rte_memcpy(dst, src, i);
       dst += i;
       bytes_written += i;
       src += (i + 1);
@@ -498,7 +499,7 @@ static inline usize nal_to_rbsp_scalar(u8* dst, const u8* src, usize len)
   // copy the remaining bytes when loop finishes without encountering another EBP
   if(len > 0)
   {
-    __builtin_memcpy(dst, src, len);
+    rte_memcpy(dst, src, len);
     bytes_written += len;
   }
 
@@ -545,6 +546,7 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
     case H264_PROFILE_ENHANCED_MULTIVIEW_DEPTH_HIGH:
     case H264_PROFILE_MFC_HIGH:
     case H264_PROFILE_MFC_DEPTH_HIGH:
+      /* 0 is monochrome 1 is 4:2:0, 2 is 4:2:2, 3 is 4:4:4 */
       sps.chroma_format_idc = ue_s();
 
       SZ_CHECK(sps.chroma_format_idc > 3, h264_sps_result, SZ_H264_INVALID_SYNTAX);

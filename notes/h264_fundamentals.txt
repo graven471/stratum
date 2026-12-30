@@ -54,3 +54,271 @@ Short-term is identified as `PicNum` and long-term is identified as `LongTermPic
 short-term have Automatic sliding window eviction long-term don't
 sort-term have Explicit eviction through MMCO long-term don't
 both long-term and short-term is invalidated by IDR.
+
+=======================================================================================================
+
+YCbCr and chroma format
+
+# YCbCr
+
+Instead of representing a picture red, green and blue, we can separate it into three components.
+
+Y'     Luma, representing brightness value
+Cb     Blue-difference chroma
+Cr     Red-difference chroma
+
+If you extract only its Y′ component, you get something resembling a grayscale screenshot.
+
+This technique is called chroma subsampling.
+
+# Chroma subsampling
+
+There are three common formats you should understand.
+
+## 4:4:4
+Every pixel has its own luma and both chroma samples
+
+Plane                   Dimensions            Samples
+Y                       4x4                    16
+Cb                      4x4                    16
+Cr                      4x4                    16
+Total                                          48
+
+## 4:2:2
+Chroma resolution is halved horizontally.
+
+Plane                    Dimensions            Samples
+Y                         4x4                   16
+Cb                        2x4                   8
+Cr                        2x4                   8
+Total                                           32
+
+## 4:2:0
+Chroma resolution is halved both horizonatally and vertically
+
+Plane                    Dimensions            Samples
+Y                         4x4                   16
+Cb                        2x2                   4
+Cr                        2x2                   4
+Total                                           24
+
+Conceptually, every 2×2 group of luma samples shares one Cb and one Cr sample.
+
+# Memory comparision
+For 1920×1080, with 8-bit components and tightly packed storage:
+
+Format                         Bytes per pixel
+RGB8                           6,220,800
+YCbCr 4:4:4                    6,220,800
+YCbCr 4:2:2                    4,147,200
+YCbCr 4:2:0                    3,110,400
+
+# sps->chroma_format_idc
+
+chroma_format_idc                      Format
+0                                       Monochrome
+1                                       4:2:0
+2                                       4:2:2
+3                                       4:4:4
+
+sps->bit_depth_luma_minus8
+sps->bit_depth_chroma_minus8
+
+determines sample precision
+
+BitDepthY = 8 + bit_depth_luma_minus8
+BitDepthC = 8 + bit_depth_chroma_minus8
+
+example:
+chroma_format_idc       = 1
+bit_depth_luma_minus8   = 0
+bit_depth_chroma_minus8 = 0
+
+Means 8-bit YCbCr 4:2:0
+
+# I420 versus NV12
+
+Both formats can represent 8-bit YCbCr 4:2:0 data. Their memory organization differs.
+
+## I420 (YUV420P)
+Three separate planes.
+
+struct i420 {
+    uint8_t Y[height][width];
+    uint8_t Cb[height / 2][width / 2];
+    uint8_t Cr[height / 2][width / 2];
+};
+
+## NV12
+Two planes, with chroma components interleaved.
+
+struct nv12 {
+    uint8_t Y[height][width];
+
+    struct {
+        uint8_t Cb;
+        uint8_t Cr;
+    } UV[height / 2][width / 2];
+};
+
+Vulkan formats are
+I420 VK_FORMAT_G8_B8_R8_3PLANE_420_UNORM
+NV12 VK_FORMAT_G8_B8R8_2PLANE_420_UNORM
+
+example:
+width                   = 1920;
+height                  = 1080;
+chroma_format_idc       = 1;
+bit_depth_luma_minus8   = 0;
+bit_depth_chroma_minus8 = 0;
+
+chroma_format_idc = 1 -> chroma sampling is 4:2:0
+
+bit_depth = 8 + 0 = 8
+
+Y is 1920x1080, Cb is 960x540, Cr is 960x540
+
+How many bytes does the reconstructed picture require, ignoring padding?
+1920*1080 + 960 * 540 + 960*540
+3110400 bytes
+
+If we change chroma_format_idc to 2 then chroma sampling is 4:2:2 only horizontal value
+of Cb and Cr will be halved vertical will stay same 960x1080
+
+we would need
+1920*1080 + 960 * 1080 + 960*1080
+4147200 bytes
+
+==============================================================================================
+
+# Macroblocks and coded picture dimensions
+
+relevant variables
+
+pic_width_in_mbs_minus1;
+pic_height_in_map_units_minus1;
+frame_mbs_only_flag;
+frame_cropping_flag;
+frame_crop_left_offset;
+frame_crop_right_offset;
+frame_crop_top_offset;
+frame_crop_bottom_offset;
+
+## What is a macroblock?
+
+H.264 divides a picture into smaller regions called macroblocks (MBs).
+
+A macroblock covers a region of 16×16 luma samples, along with the corresponding chroma samples.
+
+H.264 divides it into the following grid.
+
+                          0-15           16-31            32-47            48-63
+0-15                      MB 0            MB 1             MB 2            MB 3
+16-31                     MB 4            MB 5             MB 6            MB 7
+32-47                     MB 8            MB 9             MB 10           MB 11
+
+Each cell represents 16x16 region.
+
+Therefore:
+
+Width in MBs  = 64/16 = 4
+Height in MBs = 48/16 = 3
+
+Total MBs = 4 x 3 = 12
+
+## Why divide pictures into macroblocks?
+
+Imagine we are streaming a game.
+
+- One region contains a moving character.
+- Another region contains a static wall.
+- Another region contains moving particles.
+- Another region contains static UI elements.
+
+Each region has different compression opportunities.
+
+By dividing the picture into smaller regions, the encoder can make different
+coding decisions for different parts of the picture.
+
+Some macroblocks might use intra prediction, others inter prediction, and some might be skipped.
+
+Macroblocks can also be partitioned into smaller regions for prediction.
+
+## What's inside a macroblock?
+
+Suppose we're using 8-bit 4:2:0.
+
+A macroblock contains:
+
+Component                   Dimensions                 Samples
+Y                           16x16                      256
+Cb                          8x8                        64
+Cr                          8x8                        64
+                                                       384
+
+Format                Y               Cb            Cr             Total samples
+Monochrome           16x16            _             _                256
+4:2:0                16x16            8x8           8x8              384
+4:2:2                16x16            8x16          8x16             512
+4:4:4                16x16            16x16         16x16            768
+
+## Understanding pic_width_in_mbs_minus1
+
+let's take a 1920x1080 picture
+
+How many macroblocks do we need horizontally?
+
+1920/16 = 120
+
+We need 120 macroblocks per row.
+
+but H.264 stores that value minus 1
+
+pic_width_in_mbs_minus1 = 119;
+
+we do PicWidthInMbs = pic_width_in_mbs_minus1 + 1;
+
+then coded_width = PicWidthInMbs * 16
+
+(119 + 1) * 16 = 1920
+
+## Understanding pic_height_in_map_units_minus1
+
+1080/16 = 67.5
+
+we need to round up ceil(67.5) = 68
+
+therefore: 68 x 16 = 1088
+
+The decoder reconstructs a coded picture with dimensions 1920×1088.
+
+But we wanted 1920×1080.
+
+## Understanding frame_mbs_only_flag
+
+H.264 supports both frame-based and field-based coding.
+
+Value            Meaning
+1                Only frame coding is permitted
+0                Frame and field coding are permitted
+
+PicHeightInMapUnits =
+    pic_height_in_map_units_minus1 + 1;
+
+FrameHeightInMbs =
+    (2 - frame_mbs_only_flag) * PicHeightInMapUnits;
+
+When frame_mbs_only_flag = 1, one map unit corresponds to one macroblock.
+When it's zero, a map unit covers a macroblock pair in the frame grid.
+
+# Frame cropping
+
+H.264 provides frame cropping information through the SPS.
+
+This tells the decoder which rectangular region of the reconstructed picture should be output.
+
+frame_cropping_flag      = 1;
+frame_crop_left_offset   = 0;
+frame_crop_right_offset  = 0;
+frame_crop_top_offset    = 0;
+frame_crop_bottom_offset = 4;
