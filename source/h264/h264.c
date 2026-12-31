@@ -2410,15 +2410,15 @@ static inline bool h264_handle_memory_management_control_operation(struct h264_d
             {
               s->reference = H264_REFERENCE_NONE;
             }
-          }
-        }
-      }
+          } /* <- if reference == ..._LONG */
+        } /* <- for loop */
 
         /* mark curr picture as long term reference */
         struct h264_dpb_slot* cur = &dpb->slots[curr_slot];
         cur->reference            = H264_REFERENCE_LONG;
         cur->long_term_frame_idx  = (u8)mmco->long_term_frame_idx;
         break;
+      }
 
       default:
         SZ_DEBUG_LOG("invalid memory_management_control_operation value %u",
