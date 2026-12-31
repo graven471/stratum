@@ -262,8 +262,6 @@ sz_no_discard struct lumen_context* lumen_init()
 
 #ifdef DEBUG_BUILD
   self->dbg_messenger = setup_debug_messenger(instance);
-#elif
-  self->dbg_messenger = VK_NULL_HANDLE;
 #endif
 
   u32 physical_device_count = 0;

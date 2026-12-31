@@ -414,7 +414,7 @@ typedef struct h264_decoder_config
 sz_define_void_result(h264_void_result, h264_result);
 sz_define_result(h264_sps_result, struct h264_sequence_parameter_set, h264_result);
 sz_define_result(h264_pps_result, struct h264_picture_parameter_set, h264_result);
-sz_define_result(h264_slice_result, h264_slice_header, h264_result);
+sz_define_result(h264_slice_result, h264_slice_header*, h264_result);
 sz_define_result(h264_decoder_result, struct h264_decoder, h264_result);
 
 sz_no_discard h264_decoder_result h264_decoder_init(struct h264_decoder_config* cfg);
@@ -424,9 +424,10 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data);
 sz_no_discard h264_pps_result h264_parse_pps(sz_span data,
     const struct h264_sequence_parameter_set         sps_table[H264_MAX_SPS_COUNT]);
 
-sz_no_discard h264_slice_result h264_parse_slice_header(sz_span data,
-    struct h264_decoder*                                        decoder,
-    const u8                                                    nal_unit_type,
-    const u8                                                    nal_ref_idc);
+sz_no_discard h264_void_result h264_parse_slice_header(sz_span data,
+    struct h264_decoder*                                       decoder,
+    const u8                                                   nal_unit_type,
+    const u8                                                   nal_ref_idc,
+    struct h264_slice_header*                                  out);
 
 sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet);

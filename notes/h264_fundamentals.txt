@@ -322,3 +322,26 @@ frame_crop_left_offset   = 0;
 frame_crop_right_offset  = 0;
 frame_crop_top_offset    = 0;
 frame_crop_bottom_offset = 4;
+
+========================================================================================================
+
+# What is a slice?
+
+A slice is a sequence of macroblocks belonging to a picture, together with a slice header describing how
+to decode them.
+
+Imagine a 128x96 picture.
+
+128/16 = 8
+96/16  = 6
+
+so we have (8 * 6) = 48 macroblocks
+
+## Understanding first_mb_in_slice
+
+assume this example:
+
+Slice               Macroblocks                 first_mb_in_slice
+0                    0-15                         0
+1                    16-31                        16
+2                    32-47                        32
