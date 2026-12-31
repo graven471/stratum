@@ -19,6 +19,7 @@
 #include "rtp/parser.h"
 #include "sz/arena.h"
 #include "sz/common.h"
+#include "sz/log.h"
 #include "sz/span.h"
 #include "sz/sz_result.h"
 #include "sz/sz_types.h"
@@ -66,7 +67,7 @@ sz_no_discard h264_decoder_result h264_decoder_init(struct h264_decoder_config* 
   struct h264_decoder decoder = {};
 
   cfg->metadata_cfg.capacity =
-      sz_max((1U << 15) * sizeof *decoder.current_au.slice_offsets, cfg->metadata_cfg.capacity);
+      sz_max((1U << 15) * sizeof *decoder.current_picture.slice_offsets, cfg->metadata_cfg.capacity);
   cfg->bitstream_cfg.capacity = sz_max((1U << 22), cfg->bitstream_cfg.capacity);
 
   if(sz_arena_init(&cfg->bitstream_cfg, &decoder.bitstream_arena) != 0)
@@ -78,15 +79,15 @@ sz_no_discard h264_decoder_result h264_decoder_init(struct h264_decoder_config* 
     return sz_err(h264_decoder_result, SZ_H264_MEMORY_ERROR);
   }
 
-  decoder.current_au.slice_offsets = sz_arena_alloc(&decoder.metadata_arena,
-      (1U << 15) * sizeof *decoder.current_au.slice_offsets, sizeof *decoder.current_au.slice_offsets);
+  decoder.current_picture.slice_offsets = sz_arena_alloc(&decoder.metadata_arena,
+      (1U << 15) * sizeof *decoder.current_picture.slice_offsets, sizeof *decoder.current_picture.slice_offsets);
 
-  decoder.current_au.bitstream =
-      sz_arena_alloc(&decoder.bitstream_arena, (1U << 22) - 256, sizeof *decoder.current_au.bitstream);
+  decoder.current_picture.bitstream = sz_arena_alloc(
+      &decoder.bitstream_arena, (1U << 22) - 256, sizeof *decoder.current_picture.bitstream);
 
   /* (fixme): remove this -256 after fixing vulkan host allocation */
-  decoder.current_au.bitstream_capacity = (1U << 22) - 256;  // 4 MiB
-  decoder.current_au.slice_capacity     = 1U << 15;          // 32,768 entries
+  decoder.current_picture.bitstream_capacity = (1U << 22) - 256;  // 4 MiB
+  decoder.current_picture.slice_capacity     = 1U << 15;          // 32,768 entries
 
   return sz_ok(h264_decoder_result, decoder);
 }
@@ -99,17 +100,17 @@ sz_no_discard static __always_inline h264_result h264_append_annexb_slice(sz_spa
    * before processing [ETH][IP][UDP][RTP][NAL Header][Slice Data]
    * after processing  [00000000000000001][NAL Header][Slice Data]
    */
-  const usize              annex_b_len = 4;
-  struct h264_access_unit* au          = &decoder->current_au;
+  const usize          annex_b_len = 4;
+  struct h264_picture* picture     = &decoder->current_picture;
 
-  if(unlikely(au->bitstream_size + rtp_payload.len + annex_b_len > au->bitstream_capacity))
+  if(unlikely(picture->bitstream_size + rtp_payload.len + annex_b_len > picture->bitstream_capacity))
     return SZ_H264_ERR_OUT_OF_MEMORY;
 
-  if(unlikely(au->slice_count >= au->slice_capacity))
+  if(unlikely(picture->slice_count >= picture->slice_capacity))
     return SZ_H264_ERR_OUT_OF_MEMORY;
 
-  au->slice_offsets[au->slice_count++] = (u32)au->bitstream_size;
-  u8* ptr                              = &au->bitstream[au->bitstream_size];
+  picture->slice_offsets[picture->slice_count++] = (u32)picture->bitstream_size;
+  u8* ptr                                        = &picture->bitstream[picture->bitstream_size];
 
   /*  00 00 00 01 | nal_header | rest */
   ptr[0] = 0;
@@ -117,7 +118,7 @@ sz_no_discard static __always_inline h264_result h264_append_annexb_slice(sz_spa
   ptr[2] = 0;
   ptr[3] = 1;
   rte_memcpy(ptr + annex_b_len, rtp_payload.ptr, rtp_payload.len);
-  au->bitstream_size += rtp_payload.len + annex_b_len;
+  picture->bitstream_size += rtp_payload.len + annex_b_len;
 
   return SZ_H264_OK;
 }
@@ -1097,18 +1098,18 @@ static inline void h264_slice_header_dump(const struct h264_slice_header* slice_
   // set all bits in ymm register to 0
   // compares src_v and 0x00 for equality
   // _mm256_movemask_epi8 extracts the MSB bit 7 of each byte in 256-bit vector and
-  // pack the bits into u32 are we not lossing the info ? no because when compare success
+  // pack the bits into u32 are we not lossing the info ? no becpicturese when compare success
   // it stores FF which is 0b11111111 in binary and if compare fails it stores 0b00000000
   // so every success byte MSB will be 1
   u32 mz = (u32)_mm256_movemask_epi8(_mm256_cmpeq_epi8(src_v, _mm256_setzero_si256()));
   // src[i] == 00 AND src[i + 1] == 00 AND src[i + 2] == 03
   u32 candidates = mz & (mz >> 1) & (m03 >> 2);
 
-  // why 0xFC because we wanna compare our src_v with <= 0x03 and there is one pattern
+  // why 0xFC becpicturese we wanna compare our src_v with <= 0x03 and there is one pattern
   // for byte 00 to 03 upper 6-bits are set to 0 for 04 bit 6 is set to 1
   // and 0xFC in binary is 11111100 so if we AND a byte with 0xFC this will happen
   // 0x00 & 0xFC = 00, 0x01 & 0xFC = 00, 0x02 & 0xFC = 0x00, 0x03 & 0xFC = 00, 0x04 & 0xFC = 0x04
-  // because as we know AND needs 1, 1 in both value to produce 1
+  // becpicturese as we know AND needs 1, 1 in both value to produce 1
   // gt3 contains 0x00 if original byte was <= 0x03
   // A nonzero value if origninal byte was > 0x03
   __m256i gt3 = _mm256_and_si256(src_v, _mm256_set1_epi8(0xFC));
@@ -1130,7 +1131,7 @@ static inline void h264_slice_header_dump(const struct h264_slice_header* slice_
   u16 keep_hi = (u16)(keep_mask >> 16);
 
   u8 arr[32];
-  // why 0x80 because when VPSHUFB encounters a control byte with bit 7 set, it writes
+  // why 0x80 becpicturese when VPSHUFB encounters a control byte with bit 7 set, it writes
   // ox00 into corresponding destination byte we need this for remaining uninitialized
   // elements of arr
   __builtin_memset(arr, 0x80, sizeof arr);
@@ -1899,21 +1900,21 @@ static inline bool is_new_picture(const struct h264_decoder* decoder,
 
 static __always_inline void h264_finalize_access_unit(struct h264_decoder* decoder)
 {
-  struct h264_access_unit* au   = &decoder->current_au;
-  au->frame_num                 = 0;
-  au->is_intra                  = 0;
-  au->idr_pic_flag              = 0;
-  au->is_reference              = 0;
-  au->idr_pic_id                = 0;
-  au->rtp_timestamp             = 0;
-  au->picture_parameter_set_id  = 0;
-  au->sequence_parameter_set_id = 0;
-  au->complementary_field_pair  = 0;
-  au->bottom_field_flag         = 0;
-  au->pic_order_cnt[0]          = 0;
-  au->pic_order_cnt[1]          = 0;
-  au->slice_count               = 0;
-  au->bitstream_size            = 0;
+  struct h264_picture* picture       = &decoder->current_picture;
+  picture->frame_num                 = 0;
+  picture->is_intra                  = 0;
+  picture->idr_pic_flag              = 0;
+  picture->is_reference              = 0;
+  picture->idr_pic_id                = 0;
+  picture->rtp_timestamp             = 0;
+  picture->picture_parameter_set_id  = 0;
+  picture->sequence_parameter_set_id = 0;
+  picture->complementary_field_pair  = 0;
+  picture->bottom_field_flag         = 0;
+  picture->pic_order_cnt[0]          = 0;
+  picture->pic_order_cnt[1]          = 0;
+  picture->slice_count               = 0;
+  picture->bitstream_size            = 0;
 }
 
 struct h264_poc_result
@@ -1999,10 +2000,10 @@ sz_no_discard static inline struct h264_poc_result h264_derive_poc_type1(const s
     const u8                   nal_ref_idc,
     const bool                 idr_pic_flag)
 { /*
-     Input to this process is FrameNumOffset of the previous picture in decoding order as specified in this clause.
+     Input to this process is FrameNumOffset of the previous picture in decoding order as specified in this clpicturese.
      Outputs of this process are either or both TopFieldOrderCnt or BottomFieldOrderCnt.
 
-     The values of TopFieldOrderCnt and BottomFieldOrderCnt are derived as specified in this clause. Let prevFrameNum
+     The values of TopFieldOrderCnt and BottomFieldOrderCnt are derived as specified in this clpicturese. Let prevFrameNum
       be equal to the frame_num of the previous picture in decoding order
 
       Let prevFrameNum be equal to the frame_num of the previous picture in decoding order
@@ -2197,11 +2198,11 @@ static inline void h264_update_poc_state(struct h264_decoder* decoder,
       decoder, curr_slice, decoder->active_sps->pic_order_cnt_type, nal_ref_idc, idr_pic_flag);
 
   /* update for every picture */
-  poc->prev_has_mmco5                  = curr_slice->has_mmco5;
-  poc->prev_frame_num                  = curr_slice->has_mmco5 ? 0 : curr_slice->frame_num;
-  poc->prev_frame_num_offset           = poc_res.frame_num_offset;
-  decoder->current_au.pic_order_cnt[0] = poc_res.pic_order_cnt[0];
-  decoder->current_au.pic_order_cnt[1] = poc_res.pic_order_cnt[1];
+  poc->prev_has_mmco5                       = curr_slice->has_mmco5;
+  poc->prev_frame_num                       = curr_slice->has_mmco5 ? 0 : curr_slice->frame_num;
+  poc->prev_frame_num_offset                = poc_res.frame_num_offset;
+  decoder->current_picture.pic_order_cnt[0] = poc_res.pic_order_cnt[0];
+  decoder->current_picture.pic_order_cnt[1] = poc_res.pic_order_cnt[1];
 
   /* reference picture only */
   if(nal_ref_idc != 0)
@@ -2223,8 +2224,8 @@ static inline void handle_ref_pic(struct h264_decoder* decoder,
     const u8                                           nal_ref_idc,
     const u8                                           idr_pic_flag)
 {
-  struct h264_dpb_slot                 slot = {};
-  const struct h264_access_unit* const au   = &decoder->current_au;
+  struct h264_dpb_slot             slot    = {};
+  const struct h264_picture* const picture = &decoder->current_picture;
 
   i64 frame_num_wrap = 0;
 
@@ -2232,7 +2233,7 @@ static inline void handle_ref_pic(struct h264_decoder* decoder,
    * the value of frame_num used in Equation 8-27 is the frame_num
    * in the slice header(s) for the current picture.
    */
-  if(slot.frame_num > au->frame_num)
+  if(slot.frame_num > picture->frame_num)
     frame_num_wrap = (i64)slot.frame_num - (i64)decoder->active_sps->max_frame_num;
   else
     frame_num_wrap = (i64)slot.frame_num;
@@ -2240,12 +2241,243 @@ static inline void handle_ref_pic(struct h264_decoder* decoder,
   i64 pic_num = 0;
 
   /* (8-28) */
-  if(au->field_pic_flag == 0)
+  if(picture->field_pic_flag == 0)
     pic_num = frame_num_wrap;
 }
 
+/* 8.2.5.3 Sliding window decoded reference picture marking process */
+static inline bool h264_sliding_window_picture_marking(struct h264_decoder* decoder)
+{
+  struct h264_dpb*                          dpb = &decoder->dpb;
+  const struct h264_sequence_parameter_set* sps = decoder->active_sps;
+
+  /* numShortTerm + numLongTerm */
+  const u32 num_ref_pics   = h264_dpb_count_ref_pics(dpb);
+  const u32 max_num_frames = sz_max(sps->max_num_ref_frames, 1U);
+
+  if(num_ref_pics == max_num_frames)
+  {
+    struct h264_dpb_slot* victim = h264_dpb_get_lowest_frame_num_wrap_short_ref_pic(dpb);
+    if(unlikely(victim == nullptr))
+    {
+      SZ_DEBUG_LOG("couldn't find short ref picture to unmark\n");
+      return false;
+    }
+
+    /* will see you soon :( goodbye */
+    victim->reference = H264_REFERENCE_NONE;
+  }
+  else if(num_ref_pics > max_num_frames)
+  {
+    SZ_DEBUG_LOG("too many reference picture in DPB oops\n");
+    return false;
+  }
+
+  return true;
+}
+
+/* 8.2.5.4 Adaptive memory control decoded reference picture marking process */
+static inline bool h264_handle_memory_management_control_operation(struct h264_decoder* decoder, const u32 curr_slot)
+{
+  if(unlikely(curr_slot >= H264_DPB_MAX_SLOTS))
+  {
+    SZ_DEBUG_LOG("Invalid slot %d", curr_slot);
+    return false;
+  }
+
+  const struct h264_dec_ref_pic_marking* curr_marking = &decoder->current_marking;
+  const struct h264_picture*             curr_picture = &decoder->current_picture;
+  struct h264_dpb*                       dpb          = &decoder->dpb;
+  struct h264_dpb_slot*                  slot         = nullptr;
+
+  /* (note): since we reject interlaced video at sps parsing field_pic_flag is always 0 for us */
+  assert(!curr_picture->idr_pic_flag);
+  assert(curr_marking->adaptive_ref_pic_marking_mode_flag);
+
+  const i32 curr_pic_num = (i32)decoder->current_picture.frame_num;
+
+  for(usize i = 0; i < curr_marking->mmco_count; ++i)
+  {
+    const struct h264_mmco* mmco = &curr_marking->mmco[i];
+    switch(mmco->memory_management_control_operation)
+    {
+      case 0:
+        return true;
+
+      case 1: {
+        const i64 pic_num_x = curr_pic_num - ((i64)mmco->difference_of_pic_nums_minus1 + 1);
+        /* 8.2.5.4.1 Marking process of a short-term reference picture as "unused for reference" */
+
+        /* a valid stream never asks for more than one lap back */
+        if(mmco->difference_of_pic_nums_minus1 >= decoder->active_sps->max_frame_num)
+          return false;
+
+        slot = h264_dpb_get_short_ref_by_pic_num(dpb, (i32)pic_num_x);
+
+        if(unlikely(slot == nullptr))
+          return false;
+
+        /* farvel */
+        slot->reference = H264_REFERENCE_NONE;
+
+        break;
+      }
+
+      case 2: {
+        /* 8.2.5.4.2 Marking process of a long-term reference picture as "unused for reference" */
+        if(unlikely(mmco->long_term_pic_num >= H264_DPB_MAX_FRAMES))
+        {
+          SZ_DEBUG_LOG("bad long_term_pic_num=%u", mmco->long_term_pic_num);
+          return false;
+        }
+
+        slot = h264_dpb_get_long_ref_by_pic_num(dpb, (i32)mmco->long_term_pic_num);
+
+        if(unlikely(slot == nullptr))
+          return false;
+
+        /* Tschüss, Ciao */
+        slot->reference = H264_REFERENCE_NONE;
+
+        break;
+      }
+
+      case 3: {
+        /* 8.2.5.4.3 Assignment process of a LongTermFrameIdx to a short-term reference picture */
+        const i64 pic_num_x = curr_pic_num - ((i64)mmco->difference_of_pic_nums_minus1 + 1);
+
+        if(unlikely((i64)mmco->long_term_frame_idx > dpb->max_long_term_frame_idx))
+          return false;
+
+        slot = h264_dpb_get_short_ref_by_pic_num(dpb, (i32)pic_num_x);
+        if(unlikely(slot == nullptr))
+          return false;
+
+        struct h264_dpb_slot* old = h264_dpb_get_long_ref_by_pic_num(dpb, (i32)mmco->long_term_frame_idx);
+        if(old)
+          old->reference = H264_REFERENCE_NONE;
+
+        slot->reference           = H264_REFERENCE_LONG;
+        slot->long_term_frame_idx = (u8)mmco->long_term_frame_idx;
+        break;
+      }
+
+      case 4: {
+        /* 8.2.5.4.4 Decoding process for MaxLongTermFrameIdx */
+        if(unlikely(mmco->max_long_term_frame_idx_plus1 > decoder->active_sps->max_num_ref_frames))
+        {
+          SZ_DEBUG_LOG("invalid max_long_term_frame_idx_plus1 %d max_num_ref_frames is %d",
+              mmco->max_long_term_frame_idx_plus1, decoder->active_sps->max_num_ref_frames);
+          return false;
+        }
+
+        dpb->max_long_term_frame_idx = (i32)((i64)mmco->max_long_term_frame_idx_plus1 - 1);
+
+        for(u32 k = 0; k < H264_DPB_MAX_SLOTS; ++k)
+        {
+          struct h264_dpb_slot* s = &dpb->slots[k];
+          /* au revoir, adiós, hei, doei */
+          if((i32)s->long_term_frame_idx > dpb->max_long_term_frame_idx && s->reference == H264_REFERENCE_LONG)
+            s->reference = H264_REFERENCE_NONE;
+        }
+
+        break;
+      }
+
+      case 5: {
+        /* 8.2.5.4.5 Marking process of all reference pictures as "unused for reference"
+          and setting MaxLongTermFrameIdx to "no long-term frame indices */
+
+        /* Arrivederci, Tot we elkaar weer ontmoeten */
+        h264_dpb_mark_all_unused_for_ref(dpb);
+        /* -1 = no long-term frame indices */
+        dpb->max_long_term_frame_idx = -1;
+        decoder->current_has_mmco5   = true;
+        break;
+      }
+
+      case 6: {
+        if(unlikely((i64)mmco->long_term_frame_idx > dpb->max_long_term_frame_idx))
+          return false;
+        /* 8.2.5.4.6 Process for assigning a long-term frame index to the current picture */
+        for(usize k = 0; k < H264_DPB_MAX_SLOTS; ++k)
+        {
+          if(dpb->slots[k].reference == H264_REFERENCE_LONG)
+          {
+            struct h264_dpb_slot* s = &dpb->slots[k];
+
+            if((u32)s->long_term_frame_idx == mmco->long_term_frame_idx)
+            {
+              s->reference = H264_REFERENCE_NONE;
+            }
+          }
+        }
+      }
+
+        /* mark curr picture as long term reference */
+        struct h264_dpb_slot* cur = &dpb->slots[curr_slot];
+        cur->reference            = H264_REFERENCE_LONG;
+        cur->long_term_frame_idx  = (u8)mmco->long_term_frame_idx;
+        break;
+
+      default:
+        SZ_DEBUG_LOG("invalid memory_management_control_operation value %u",
+            mmco->memory_management_control_operation);
+        return false;
+    }
+  }
+
+  return true;
+}
+
 /* 8.2.5.1 Sequence of operations for decoded reference picture marking process */
-static inline void h264_reference_picture_marking(struct h264_access_unit* au) {}
+static inline bool h264_reference_picture_marking(struct h264_decoder* decoder, u32 curr_slot)
+{
+  assert(curr_slot < H264_DPB_MAX_SLOTS);
+
+  const struct h264_picture*             pic          = &decoder->current_picture;
+  struct h264_dpb*                       dpb          = &decoder->dpb;
+  const struct h264_dec_ref_pic_marking* curr_marking = &decoder->current_marking;
+
+  assert(dpb->slots[curr_slot].reference == H264_REFERENCE_NONE);
+
+  if(pic->idr_pic_flag)
+  {
+    h264_dpb_mark_all_unused_for_ref(dpb);
+
+    /* long_term_ref flag is equal to 1 */
+    if(curr_marking->long_term_reference_flag)
+    {
+      dpb->slots[curr_slot].reference           = H264_REFERENCE_LONG;
+      dpb->slots[curr_slot].long_term_frame_idx = 0;
+      dpb->max_long_term_frame_idx              = 0;
+    }
+    else
+    {
+      dpb->slots[curr_slot].reference = H264_REFERENCE_SHORT;
+      /* -1 = "no long-term frame indices" */
+      dpb->max_long_term_frame_idx = -1;
+    }
+
+    return true;
+  }
+
+  bool success;
+
+  /* current picture is not an IDR picture */
+  if(curr_marking->adaptive_ref_pic_marking_mode_flag)
+    success = h264_handle_memory_management_control_operation(decoder, curr_slot);
+  else
+    success = h264_sliding_window_picture_marking(decoder);
+
+  if(unlikely(!success))
+    return false;
+
+  if(dpb->slots[curr_slot].reference == H264_REFERENCE_NONE)
+    dpb->slots[curr_slot].reference = H264_REFERENCE_SHORT;
+
+  return true;
+}
 
 sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet)
 {
@@ -2301,7 +2533,7 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
         case 18:
           // if(decoder->b_is_prev_slice_hdr)
           {
-            /* finalize old AU, begin processing of new and reset prev_slice_hdr we can submit to vulkan video here */
+            /* finalize old picture, begin processing of new and reset prev_slice_hdr we can submit to vulkan video here */
             // h264_finalize_access_unit(decoder, );
             // decoder->b_is_prev_slice_hdr = false;
           }
@@ -2372,31 +2604,33 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
           /* (todo): move some stuffs in h264_finish_picture() */
 
           /* 7.4.1.2.4 Detection of the first VCL NAL unit of a primary coded picture */
-          if(decoder->current_au.slice_count > 0 && is_new_picture(decoder, &slice_hdr, nal_ref_idc, idr_pic_flag))
+          if(decoder->current_picture.slice_count > 0
+              && is_new_picture(decoder, &slice_hdr, nal_ref_idc, idr_pic_flag))
           {
             /* first VCL nal unit of a new picture */
-            const struct h264_access_unit*     au   = &decoder->current_au;
-            const struct h264_prev_slice_info* prev = &decoder->prev_slice_info;
+            const struct h264_picture*         picture = &decoder->current_picture;
+            const struct h264_prev_slice_info* prev    = &decoder->prev_slice_info;
 
             /* temp dump */
             fprintf(stderr,
-                "[H264][AU] RTP_TS=%u | frame_num=%u | SPS=%u | PPS=%u | "
+                "[H264][picture] RTP_TS=%u | frame_num=%u | SPS=%u | PPS=%u | "
                 "IDR=%u | idr_pic_id=%u | intra=%u | ref=%u | nal_ref_idc=%u | "
                 "slice_type=%u | slices=%u | bytes=%zu | "
                 "POC_type=%u | POC_lsb=%u | POC=[%d, %d] | "
                 "field=%u | bottom=%u | complementary=%u\n",
-                (unsigned)au->rtp_timestamp, (unsigned)au->frame_num, (unsigned)au->sequence_parameter_set_id,
-                (unsigned)au->picture_parameter_set_id, (unsigned)au->idr_pic_flag,
-                (unsigned)au->idr_pic_id, (unsigned)au->is_intra, (unsigned)au->is_reference,
-                (unsigned)prev->nal_ref_idc, (unsigned)(prev->slice_type), (unsigned)au->slice_count,
-                au->bitstream_size, (unsigned)prev->pic_order_cnt_type, (unsigned)prev->pic_order_cnt_lsb,
-                (int)au->pic_order_cnt[0], (int)au->pic_order_cnt[1], (unsigned)au->field_pic_flag,
-                (unsigned)au->bottom_field_flag, (unsigned)au->complementary_field_pair);
+                (unsigned)picture->rtp_timestamp, (unsigned)picture->frame_num,
+                (unsigned)picture->sequence_parameter_set_id, (unsigned)picture->picture_parameter_set_id,
+                (unsigned)picture->idr_pic_flag, (unsigned)picture->idr_pic_id,
+                (unsigned)picture->is_intra, (unsigned)picture->is_reference, (unsigned)prev->nal_ref_idc,
+                (unsigned)(prev->slice_type), (unsigned)picture->slice_count, picture->bitstream_size,
+                (unsigned)prev->pic_order_cnt_type, (unsigned)prev->pic_order_cnt_lsb,
+                (int)picture->pic_order_cnt[0], (int)picture->pic_order_cnt[1], (unsigned)picture->field_pic_flag,
+                (unsigned)picture->bottom_field_flag, (unsigned)picture->complementary_field_pair);
 
             fprintf(stderr, "          slice_offsets = [");
 
-            for(u32 i = 0; i < au->slice_count; ++i)
-              fprintf(stderr, "%s%u", i ? ", " : "", (unsigned)au->slice_offsets[i]);
+            for(u32 i = 0; i < picture->slice_count; ++i)
+              fprintf(stderr, "%s%u", i ? ", " : "", (unsigned)picture->slice_offsets[i]);
 
             fprintf(stderr, "]\n");
 
@@ -2406,20 +2640,21 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
           }
 
           /* first slice of new picture, update the access unit */
-          if(decoder->current_au.slice_count == 0)
+          if(decoder->current_picture.slice_count == 0)
           {
-            struct h264_access_unit* au   = &decoder->current_au;
-            au->picture_parameter_set_id  = slice_hdr.pic_parameter_set_id;
-            au->sequence_parameter_set_id = decoder->active_sps->seq_parameter_set_id;
-            au->idr_pic_id                = idr_pic_flag ? slice_hdr.idr_pic_id : 0;
-            au->frame_num                 = slice_hdr.frame_num;
-            au->bottom_field_flag         = slice_hdr.bottom_field_flag;
-            au->idr_pic_flag              = idr_pic_flag;
-            au->rtp_timestamp             = packet->timestamp;
-            au->is_reference              = is_reference;
-            au->field_pic_flag            = slice_hdr.field_pic_flag;
-            au->is_intra                  = 0;
-            au->complementary_field_pair  = 0;
+            struct h264_picture* picture       = &decoder->current_picture;
+            picture->picture_parameter_set_id  = slice_hdr.pic_parameter_set_id;
+            picture->sequence_parameter_set_id = decoder->active_sps->seq_parameter_set_id;
+            picture->idr_pic_id                = idr_pic_flag ? slice_hdr.idr_pic_id : 0;
+            picture->frame_num                 = slice_hdr.frame_num;
+            picture->bottom_field_flag         = slice_hdr.bottom_field_flag;
+            picture->idr_pic_flag              = idr_pic_flag;
+            picture->rtp_timestamp             = packet->timestamp;
+            picture->is_reference              = is_reference;
+            picture->field_pic_flag            = slice_hdr.field_pic_flag;
+            decoder->current_marking           = slice_hdr.dec_ref_pic_marking;
+            picture->is_intra                  = 0;
+            picture->complementary_field_pair  = 0;
           }
 
           /* [00 00 00 01] [nal_header] [slice_header] [slice_data] */

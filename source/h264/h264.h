@@ -2,10 +2,12 @@
 
 #include "rtp/parser.h"
 #include "sz/arena.h"
+#include "sz/log.h"
 #include "sz/span.h"
 #include "sz/sz_result.h"
 #include "sz/sz_types.h"
 #include <assert.h>
+#include <sys/cdefs.h>
 
 #ifdef DEBUG_BUILD
 #include <stdio.h>
@@ -285,6 +287,112 @@ typedef struct h264_poc
   i32 bottom; /* BottomFieldOrderCnt */
 } h264_poc;
 
+typedef enum : u8
+{
+  H264_REFERENCE_NONE = 0,
+  H264_REFERENCE_SHORT,
+  H264_REFERENCE_LONG
+} h264_reference_type;
+
+constexpr u32 H264_DPB_MAX_FRAMES = 16;                      /* spec limit */
+constexpr u32 H264_DPB_MAX_SLOTS  = H264_DPB_MAX_FRAMES + 1; /* + current */
+
+struct h264_dpb_slot
+{
+  struct h264_poc     poc;       /* output ordering */
+  u32                 frame_num; /* reference picture numbering */
+  i32                 frame_num_wrap;
+  h264_reference_type reference; /* none, short, long */
+  bool                needed_for_output;
+  u8                  long_term_frame_idx;
+};
+
+struct h264_dpb
+{
+  struct h264_dpb_slot slots[H264_DPB_MAX_SLOTS];
+  i32                  max_long_term_frame_idx;
+};
+
+static __always_inline void h264_dpb_mark_all_unused_for_ref(struct h264_dpb* dpb)
+{
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+    dpb->slots[i].reference = H264_REFERENCE_NONE;
+}
+
+static __always_inline bool h264_dpb_image_in_use(const struct h264_dpb* dpb, u32 index)
+{
+  assert(index < H264_DPB_MAX_SLOTS);
+
+  const struct h264_dpb_slot* slot = &dpb->slots[index];
+  return slot->reference != H264_REFERENCE_NONE || slot->needed_for_output;
+}
+
+static inline u32 h264_dpb_count_ref_pics(const struct h264_dpb* dpb)
+{
+  u32 count = 0;
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+  {
+    if(dpb->slots[i].reference != H264_REFERENCE_NONE)
+      ++count;
+  }
+
+  return count;
+}
+
+static inline struct h264_dpb_slot* h264_dpb_get_short_ref_by_pic_num(struct h264_dpb* dpb, const i32 pic_num)
+{
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+  {
+    struct h264_dpb_slot* slot = &dpb->slots[i];
+    if(slot->reference == H264_REFERENCE_SHORT && slot->frame_num_wrap == pic_num)
+      return slot;
+  }
+
+  SZ_DEBUG_LOG("short term pic %d not found", pic_num);
+
+  return nullptr;
+}
+
+static __always_inline struct h264_dpb_slot* h264_dpb_get_long_ref_by_pic_num(struct h264_dpb* dpb,
+    const i32 long_term_pic_num)
+{
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+  {
+    struct h264_dpb_slot* slot = &dpb->slots[i];
+    if(slot->reference == H264_REFERENCE_LONG && slot->long_term_frame_idx == long_term_pic_num)
+      return slot;
+  }
+
+  SZ_DEBUG_LOG("long term pic %d not found", long_term_pic_num);
+
+  return nullptr;
+}
+
+static inline struct h264_dpb_slot* h264_dpb_get_lowest_frame_num_wrap_short_ref_pic(struct h264_dpb* dbp)
+{
+  struct h264_dpb_slot* slot = nullptr;
+
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+  {
+    if(dbp->slots[i].reference == H264_REFERENCE_SHORT
+        && (!slot || dbp->slots[i].frame_num_wrap < slot->frame_num_wrap))
+      slot = &dbp->slots[i];
+  }
+
+  return slot;
+}
+
+static __always_inline i32 h264_dpb_find_free(const struct h264_dpb* dpb)
+{
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+  {
+    if(dpb->slots[i].reference == H264_REFERENCE_NONE && !dpb->slots[i].needed_for_output)
+      return (i32)i;
+  }
+
+  return -1;
+}
+
 /* (todo): currently this has some duplicates handle that later */
 struct h264_decoder
 {
@@ -298,7 +406,7 @@ struct h264_decoder
   struct sz_arena metadata_arena;
 
   /* picture being assembled */
-  struct h264_access_unit
+  struct h264_picture
   {
     u8*   bitstream;
     usize bitstream_size;
@@ -323,7 +431,7 @@ struct h264_decoder
     /* (todo): replace this with struct h264_poc */
     /* [0] = TopFieldOrderCnt and [1] = BottomFieldOrderCnt */
     i32 pic_order_cnt[2];
-  } current_au;
+  } current_picture;
 
   /* last picture that went through POC */
   struct h264_poc_state
@@ -355,90 +463,12 @@ struct h264_decoder
     u8  idr_pic_flag;
     u8  bottom_field_flag;
   } prev_slice_info;
+
+  struct h264_dec_ref_pic_marking current_marking;
+  struct h264_dpb                 dpb;
+  bool                            current_has_mmco5;
 };
 
-typedef enum : u8
-{
-  H264_REFERENCE_NONE = 0,
-  H264_REFERENCE_SHORT,
-  H264_REFERENCE_LONG
-} h264_reference_type;
-
-constexpr u32 H264_DPB_MAX_FRAMES = 16;                      /* spec limit */
-constexpr u32 H264_DPB_MAX_SLOTS  = H264_DPB_MAX_FRAMES + 1; /* + current */
-
-struct h264_dpb_slot
-{
-  struct h264_poc     poc;       /* output ordering */
-  u32                 frame_num; /* reference picture numbering */
-  i32                 frame_num_wrap;
-  u32                 long_term_frame_idx;
-  h264_reference_type reference; /* none, short, long */
-  bool                needed_for_output;
-};
-
-struct h264_dpb
-{
-  struct h264_dpb_slot slots[H264_DPB_MAX_SLOTS];
-};
-
-static inline void h264_dpb_mark_all_unsed_for_ref(struct h264_dpb* dpb)
-{
-  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
-    dpb->slots[i].reference = H264_REFERENCE_NONE;
-}
-
-static inline bool h264_dbp_image_in_use(const struct h264_dpb* dpb, u32 index)
-{
-  assert(index < H264_DPB_MAX_SLOTS);
-
-  const struct h264_dpb_slot* slot = &dpb->slots[index];
-  return slot->reference != H264_REFERENCE_NONE || slot->needed_for_output;
-}
-
-static inline u32 h264_dpb_count_ref_pics(const struct h264_dpb* dpb)
-{
-  u32 count = 0;
-  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
-  {
-    if(dpb->slots[i].reference != H264_REFERENCE_NONE)
-      ++count;
-  }
-
-  return count;
-}
-
-static inline struct h264_dpb_slot* h264_dpb_get_short_ref_by_pic_num(struct h264_dpb* dpb, const i32 pic_num)
-{
-  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
-  {
-    struct h264_dpb_slot* slot = &dpb->slots[i];
-    if(slot->reference == H264_REFERENCE_SHORT && slot->frame_num_wrap == pic_num)
-      return slot;
-  }
-
-#ifdef DEBUG_BUILD
-  fprintf(stderr, "short term pic %d not found\n", pic_num);
-#endif
-
-  return nullptr;
-}
-
-static inline struct h264_dpb_slot* h264_dpb_get_long_ref_by_pic_num(struct h264_dpb* dpb, const i32 pic_num)
-{
-  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
-  {
-    struct h264_dpb_slot* slot = &dpb->slots[i];
-    if(slot->reference == H264_REFERENCE_LONG && slot->frame_num_wrap == pic_num)
-      return slot;
-  }
-
-#ifdef DEBUG_BUILD
-  fprintf(stderr, "long term pic %d not found\n", pic_num);
-#endif
-
-  return nullptr;
-}
 
 typedef enum
 {
