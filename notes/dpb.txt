@@ -1,0 +1,121 @@
+# what is it?
+
+at this I know that video doesn't send full pictures everytime it send changes
+
+like if I am recording around colosseum and I am shaking my head (whatever) the colosseum is not changing
+right so why send colosseum pixels again and again encoder can say ok colosseum is same you head just moved
+slightly so is here pixels for that.
+
+so how is it related to DPB well suppose display order is 1 -> 2 -> 3 -> 4
+
+pic 1 is colosseum its static picture 2 needs it for a final picture
+and picture 4 is Eiffel tower and picture 3 is my head again
+
+so we need picture 4 first to decode picture 3 and picture 1 to decode picture 2
+
+our decode order will be  1 -> 2 -> 4 -> 3
+
+so what DPB does is that
+
+Decode               what happens
+1                    show 1, keep it, 2 needs it
+2(copies from 1)     show it
+4                    hold it, not its turn yet
+3(copies from 4)     show 3, then show 4
+
+so lifetime depends on two thing (1) future picture needs this (2) not its turn yet so we can't just
+reuse it after display because of (1) or we can even reuse it after reference because of (2)
+
+
+## used_for_reference
+
+it answers: Do I need to preserve this picture's pixel for decoding other pictures?
+
+- Picture A contains the Colosseum.
+- Picture B uses pixels from A.
+- Picture C also uses pixels from A.
+
+Even if you've already displayed A, you must preserve its pixels.
+
+## needed_for_output
+
+it answers: Do I still need to output this picture for presentation?
+
+You've decoded B, but you cannot display it yet because C and D must appear first.
+
+therefore B has: needed_for_output = true
+
+===================================================================================
+
+# Short-term and long-term references
+
+## Short-term references
+
+suppose sps->max_num_ref_frames = 3
+
+Decoded picture                  References retained
+A                                 A
+B                                 A, B
+C                                 A, B, C
+D                                 B, C, D
+E                                 C, D, E
+F                                 D, E, F
+
+Notice that when D arrives, A loses its reference status.
+When E arrives, B loses its reference status.
+
+## Long-term references
+
+Suppose A is marked as a long-term reference.
+
+Decoded picture                 short-term references               Long-term references
+A                                 _                                   A
+B                                 B                                   A
+C                                 B, C                                A
+D                                 C, D                                A
+E                                 D, E                                A
+F                                 E, F                                A
+
+Long-term references remain until reference marking removes or replaces them, or a reset clears them.
+
+example A bus drives past colosseum
+
+A:      clean Colosseum        (long-term)
+B..E:   bus crossing           (short-term, sliding)
+F:      wall from A, rest from E
+
+# How does the decoder identify them?
+
+Property                Short-term                   Long-term
+Identification           PicNum                       LongTermPicNum
+Based on                 frame_num and wraparound     Assigned long-term index
+Sliding window eviction  Yes                          No
+Can be removed by MMCO   Yes                          Yes
+Counts toward            Yes                          Yes
+max_num_ref_frames
+
+# connection with nal_ref_idc
+
+nal_ref_idc == 0 // non reference picture
+nal_ref_idc != 0 // reference picture
+
+A value of 3 doesn't mean long-term, and a value of 1 doesn't mean short-term.
+
+# Important variables
+
+long_term_reference_flag
+adaptive_ref_pic_marking_mode_flag
+
+memory_management_control_operation
+
+long_term_reference_flag                Reference status
+0                                        Short-term
+1                                        Long-term with index 0
+
+For non-IDR reference pictures, adaptive reference picture marking can assign
+long-term status through MMCO commands.
+
+adaptive_ref_pic_marking_mode_flag               Meaning
+0                                                 automatic: sliding window, oldest short-term goes if full
+1                                                 manual: the encoder sends MMCO commands,
+                                                          and the sliding window doesn't run

@@ -5,6 +5,11 @@
 #include "sz/span.h"
 #include "sz/sz_result.h"
 #include "sz/sz_types.h"
+#include <assert.h>
+
+#ifdef DEBUG_BUILD
+#include <stdio.h>
+#endif
 
 #define RTP_PT_H264 96
 
@@ -87,15 +92,15 @@ struct h264_vui
 struct h264_hrd_parameters
 {
   u32 cpb_cnt_minus1;                          /* ue(v) */
-  u8  bit_rate_scale;                          /* u(4) */
-  u8  cpb_size_scale;                          /* u(4) */
   u32 bit_rate_value_minus1[32];               /* ue(v) */
   u32 cpb_size_value_minus1[32];               /* ue(v) */
+  u8  bit_rate_scale;                          /* u(4) */
+  u8  cpb_size_scale;                          /* u(4) */
+  u8  dpb_output_delay_length_minus1;          /* u(5) */
+  u8  time_offset_length;                      /* u(5) */
   u8  cbr_flag[32];                            /* u(1) */
   u8  initial_cpb_removal_delay_length_minus1; /* u(5) */
   u8  cpb_removal_delay_length_minus1;         /* u(5) */
-  u8  dpb_output_delay_length_minus1;          /* u(5) */
-  u8  time_offset_length;                      /* u(5) */
 };
 
 // refer to H264 ITU-T specs 7.3.2.1.1 Sequence parameter set data syntax
@@ -104,9 +109,9 @@ struct h264_sequence_parameter_set
   u8   profile_idc;                          /* u(8) */
   u8   constraint_set_flags;                 /* 6x u(1) */
   u8   level_idc;                            /* u(8) */
+  u8   separate_colour_plane_flag;           /* u(1) either 0 or 1 */
   u32  seq_parameter_set_id;                 /* ue(v) needs Exp-Golomb decoding */
   u32  chroma_format_idc;                    /* ue(v) */
-  u8   separate_colour_plane_flag;           /* u(1) either 0 or 1 */
   u32  bit_depth_luma_minus8;                /* ue(v) */
   u32  bit_depth_chroma_minus8;              /* ue(v) */
   u8   qpprime_y_zero_transform_bypass_flag; /* u(1) */
@@ -115,16 +120,17 @@ struct h264_sequence_parameter_set
   u8   scaling_list_8x8[6][64];
   bool use_default_scaling_matrix_flag[12];
   u8   seq_scaling_list_present_flag[12];     /* u(1) */
+  u8   delta_pic_order_always_zero_flag;      /* u(1) */
+  u8   gaps_in_frame_num_value_allowed_flag;  /* u(1) */
+  u8   vui_parameters_present_flag;           /* u(1) */
   u32  log2_max_frame_num_minus4;             /* ue(v) */
   u32  pic_order_cnt_type;                    /* ue(v) */
   u32  log2_max_pic_order_cnt_lsb_minus4;     /* ue(v) */
-  u8   delta_pic_order_always_zero_flag;      /* u(1) */
   i32  offset_for_non_ref_pic;                /* se(v) */
   i32  offset_for_top_to_bottom_field;        /* se(v) */
   u32  num_ref_frames_in_pic_order_cnt_cycle; /* ue(v) */
   i32  offset_for_ref_frame[256];             /* se(v) */
   u32  max_num_ref_frames;                    /* ue(v) */
-  u8   gaps_in_frame_num_value_allowed_flag;  /* u(1) */
   u32  pic_width_in_mbs_minus1;               /* ue(v) */
   u32  pic_height_in_map_units_minus1;        /* ue(v) */
   u8   frame_mbs_only_flag;                   /* u(1) */
@@ -135,7 +141,6 @@ struct h264_sequence_parameter_set
   u32  frame_crop_right_offset;               /* ue(v) */
   u32  frame_crop_top_offset;                 /* ue(v) */
   u32  frame_crop_bottom_offset;              /* ue(v) */
-  u8   vui_parameters_present_flag;           /* u(1) */
   bool vui_present;
   /* Derived variables (not encoded in the bitstream) */
   u8              max_dpb_frames;
@@ -154,13 +159,13 @@ struct h264_picture_parameter_set
   u32 seq_parameter_set_id;                         /* ue(v) */
   u8  entropy_coding_mode_flag;                     /* u(1) */
   u8  bottom_field_pic_order_in_frame_present_flag; /* u(1) */
+  u8  weighted_pred_flag;                           /* u(1) */
+  u8  weighted_bipred_idc;                          /* u(2) */
   u32 num_slice_groups_minus1;                      /* ue(v) */
   u32 pic_size_in_map_units_minus1;                 /* ue(v) */
   /* i am not storing slice_group_id[i] cause i am not decoding FMO stuffs */
   u32  num_ref_idx_l0_default_active_minus1;   /* ue(v) */
   u32  num_ref_idx_l1_default_active_minus1;   /* ue(v) */
-  u8   weighted_pred_flag;                     /* u(1) */
-  u8   weighted_bipred_idc;                    /* u(2) */
   i32  pic_init_qp_minus26;                    /* se(v) */
   i32  pic_init_qs_minus26;                    /* se(v) */
   i32  chroma_qp_index_offset;                 /* se(v) */
@@ -206,12 +211,12 @@ static_assert(alignof(h264_pred_weight_table) == 4);
 
 typedef struct h264_mmco
 {
-  u8  adaptive_ref_pic_marking_mode_flag;  /* u(1) */
   u32 memory_management_control_operation; /* ue(v) */
   u32 difference_of_pic_nums_minus1;       /* ue(v) */
   u32 long_term_pic_num;                   /* ue(v) */
   u32 long_term_frame_idx;                 /* ue(v) */
   u32 max_long_term_frame_idx_plus1;       /* ue(v) */
+  u8  adaptive_ref_pic_marking_mode_flag;  /* u(1) */
 } h264_mmco;
 
 typedef struct h264_dec_ref_pic_marking
@@ -236,29 +241,29 @@ typedef struct h264_slice_header
   u32                             first_mb_in_slice;                 /* ue(v) */
   u32                             slice_type;                        /* ue(v) */
   u32                             pic_parameter_set_id;              /* ue(v) */
-  u16                             color_plane_id;                    /* u(2) */
   u32                             frame_num;                         /* u(v) */
-  u8                              field_pic_flag;                    /* u(1) */
-  u8                              bottom_field_flag;                 /* u(1) */
   u32                             idr_pic_id;                        /* ue(v) */
   u32                             pic_order_cnt_lsb;                 /* u(v) */
   i32                             delta_pic_order_cnt_bottom;        /* se(v) */
   i32                             delta_pic_order_cnt[2];            /* se(v) */
   u32                             redundant_pic_cnt;                 /* ue(v) */
-  u8                              direct_spatial_mv_pred_flag;       /* u(1) */
-  u8                              num_ref_idx_active_override_flag;  /* u(1) */
   u32                             num_ref_idx_l0_active_minus1;      /* ue(v) */
   u32                             num_ref_idx_l1_active_minus1;      /* ue(v) */
   u32                             cabac_init_idc;                    /* ue(v) */
   i32                             slice_qp_delta;                    /* se(v) */
+  u8                              direct_spatial_mv_pred_flag;       /* u(1) */
+  u8                              num_ref_idx_active_override_flag;  /* u(1) */
   u8                              sp_for_switch_flag;                /* u(1) */
+  u8                              ref_pic_list_modification_flag_l0; /* u(1) */
   i32                             slice_qs_delta;                    /* se(v) */
   u32                             disable_deblocking_filter_idc;     /* ue(v) */
   i32                             slice_alpha_c0_offset_div2;        /* se(v) */
   i32                             slice_beta_offset_div2;            /* se(v) */
   u32                             slice_group_change_cycle;          /* u(v) */
-  u8                              ref_pic_list_modification_flag_l0; /* u(1) */
   u32                             modification_of_pic_nums_idc;      /* ue(v) */
+  u16                             color_plane_id;                    /* u(2) */
+  u8                              field_pic_flag;                    /* u(1) */
+  u8                              bottom_field_flag;                 /* u(1) */
   u8                              ref_pic_list_modification_flag_l1; /* u(1) */
   bool                            has_mmco5;                         /* derived */
   struct h264_pred_weight_table   pred_weight_table;
@@ -274,6 +279,12 @@ enum h264_slice_type
   H264_SLICE_SI = 4,
 };
 
+typedef struct h264_poc
+{
+  i32 top;    /* TopFieldOrderCnt */
+  i32 bottom; /* BottomFieldOrderCnt */
+} h264_poc;
+
 /* (todo): currently this has some duplicates handle that later */
 struct h264_decoder
 {
@@ -286,6 +297,7 @@ struct h264_decoder
   struct sz_arena bitstream_arena;
   struct sz_arena metadata_arena;
 
+  /* picture being assembled */
   struct h264_access_unit
   {
     u8*   bitstream;
@@ -308,10 +320,12 @@ struct h264_decoder
     u8 is_intra;
     u8 is_reference;
     u8 complementary_field_pair;
+    /* (todo): replace this with struct h264_poc */
     /* [0] = TopFieldOrderCnt and [1] = BottomFieldOrderCnt */
     i32 pic_order_cnt[2];
   } current_au;
 
+  /* last picture that went through POC */
   struct h264_poc_state
   {
     i32  prev_pic_order_cnt_msb;
@@ -325,6 +339,7 @@ struct h264_decoder
     bool prev_ref_top_field_order_cnt;
   } h264_poc_state;
 
+  /* last seen slice */
   struct h264_prev_slice_info
   {
     u32 pic_order_cnt_type;
@@ -341,6 +356,89 @@ struct h264_decoder
     u8  bottom_field_flag;
   } prev_slice_info;
 };
+
+typedef enum : u8
+{
+  H264_REFERENCE_NONE = 0,
+  H264_REFERENCE_SHORT,
+  H264_REFERENCE_LONG
+} h264_reference_type;
+
+constexpr u32 H264_DPB_MAX_FRAMES = 16;                      /* spec limit */
+constexpr u32 H264_DPB_MAX_SLOTS  = H264_DPB_MAX_FRAMES + 1; /* + current */
+
+struct h264_dpb_slot
+{
+  struct h264_poc     poc;       /* output ordering */
+  u32                 frame_num; /* reference picture numbering */
+  i32                 frame_num_wrap;
+  u32                 long_term_frame_idx;
+  h264_reference_type reference; /* none, short, long */
+  bool                needed_for_output;
+};
+
+struct h264_dpb
+{
+  struct h264_dpb_slot slots[H264_DPB_MAX_SLOTS];
+};
+
+static inline void h264_dpb_mark_all_unsed_for_ref(struct h264_dpb* dpb)
+{
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+    dpb->slots[i].reference = H264_REFERENCE_NONE;
+}
+
+static inline bool h264_dbp_image_in_use(const struct h264_dpb* dpb, u32 index)
+{
+  assert(index < H264_DPB_MAX_SLOTS);
+
+  const struct h264_dpb_slot* slot = &dpb->slots[index];
+  return slot->reference != H264_REFERENCE_NONE || slot->needed_for_output;
+}
+
+static inline u32 h264_dpb_count_ref_pics(const struct h264_dpb* dpb)
+{
+  u32 count = 0;
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+  {
+    if(dpb->slots[i].reference != H264_REFERENCE_NONE)
+      ++count;
+  }
+
+  return count;
+}
+
+static inline struct h264_dpb_slot* h264_dpb_get_short_ref_by_pic_num(struct h264_dpb* dpb, const i32 pic_num)
+{
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+  {
+    struct h264_dpb_slot* slot = &dpb->slots[i];
+    if(slot->reference == H264_REFERENCE_SHORT && slot->frame_num_wrap == pic_num)
+      return slot;
+  }
+
+#ifdef DEBUG_BUILD
+  fprintf(stderr, "short term pic %d not found\n", pic_num);
+#endif
+
+  return nullptr;
+}
+
+static inline struct h264_dpb_slot* h264_dpb_get_long_ref_by_pic_num(struct h264_dpb* dpb, const i32 pic_num)
+{
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; ++i)
+  {
+    struct h264_dpb_slot* slot = &dpb->slots[i];
+    if(slot->reference == H264_REFERENCE_LONG && slot->frame_num_wrap == pic_num)
+      return slot;
+  }
+
+#ifdef DEBUG_BUILD
+  fprintf(stderr, "long term pic %d not found\n", pic_num);
+#endif
+
+  return nullptr;
+}
 
 typedef enum
 {

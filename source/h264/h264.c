@@ -62,6 +62,7 @@ sz_no_discard h264_decoder_result h264_decoder_init(struct h264_decoder_config* 
   if(cfg->bitstream_cfg.capacity == 0 || cfg->metadata_cfg.capacity == 0)
     return sz_err(h264_decoder_result, SZ_H264_ERR_INVALID_ARGUMENT);
 
+  /* (fixme): use internal arena to allocate this */
   struct h264_decoder decoder = {};
 
   cfg->metadata_cfg.capacity =
@@ -633,6 +634,9 @@ sz_no_discard h264_sps_result h264_parse_sps(sz_span data)
   sps.pic_width_in_mbs_minus1              = ue_s();
   sps.pic_height_in_map_units_minus1       = ue_s();
   sps.frame_mbs_only_flag                  = u_s(1);
+
+  /* we don't support interlace video */
+  SZ_CHECK(!sps.frame_mbs_only_flag, h264_sps_result, SZ_H264_UNSUPPORTED_FEATURE);
 
   SZ_CHECK(sps.pic_width_in_mbs_minus1 >= H264_MAX_MB_WIDTH, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
   SZ_CHECK(sps.pic_height_in_map_units_minus1 >= H264_MAX_MB_HEIGHT, h264_sps_result, SZ_H264_ERR_OUT_OF_RANGE);
@@ -1591,10 +1595,11 @@ sz_no_discard static inline h264_void_result dec_ref_pic_marking(bitreader* br,
       pic_marking->mmco_count = 0;
       u32 op;
 
+      constexpr usize H264_MMCO_CURRENT_TO_LONG = 6;
+
       while((op = ue_s()) != 0)
       {
-        /* (todo): do not use lucky number */
-        SZ_CHECK(op > 6, h264_void_result, SZ_H264_INVALID_SYNTAX);
+        SZ_CHECK(op > H264_MMCO_CURRENT_TO_LONG, h264_void_result, SZ_H264_INVALID_SYNTAX);
         SZ_CHECK(pic_marking->mmco_count >= H264_MAX_MMCO_COUNT, h264_void_result, SZ_H264_ERR_OUT_OF_RANGE);
 
         h264_mmco* const mmco = &pic_marking->mmco[pic_marking->mmco_count];
@@ -2213,6 +2218,35 @@ static inline void h264_update_poc_state(struct h264_decoder* decoder,
   }
 }
 
+static inline void handle_ref_pic(struct h264_decoder* decoder,
+    const struct h264_slice_header*                    slice,
+    const u8                                           nal_ref_idc,
+    const u8                                           idr_pic_flag)
+{
+  struct h264_dpb_slot                 slot = {};
+  const struct h264_access_unit* const au   = &decoder->current_au;
+
+  i64 frame_num_wrap = 0;
+
+  /* (8-27) deriving FrameNumWrap
+   * the value of frame_num used in Equation 8-27 is the frame_num
+   * in the slice header(s) for the current picture.
+   */
+  if(slot.frame_num > au->frame_num)
+    frame_num_wrap = (i64)slot.frame_num - (i64)decoder->active_sps->max_frame_num;
+  else
+    frame_num_wrap = (i64)slot.frame_num;
+
+  i64 pic_num = 0;
+
+  /* (8-28) */
+  if(au->field_pic_flag == 0)
+    pic_num = frame_num_wrap;
+}
+
+/* 8.2.5.1 Sequence of operations for decoded reference picture marking process */
+static inline void h264_reference_picture_marking(struct h264_access_unit* au) {}
+
 sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet)
 {
   if(unlikely((packet->payload_type != RTP_PT_H264)))
@@ -2224,8 +2258,8 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
   if(unlikely(((nal >> 7) & 0x01) != 0))
     return SZ_H264_INVALID_SYNTAX;
 
-  // reference important idicator
   const u8                nal_ref_idc   = (nal >> 5) & 0x03;
+  const bool              is_reference  = nal_ref_idc != 0;
   const nal_packet_type_t nal_pkt_type  = get_nal_packet_type(nal);
   const u8                nal_unit_type = nal & 0x1F;
   const u8                idr_pic_flag  = nal_unit_type == 5;
@@ -2332,6 +2366,11 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
           if(unlikely(sz_is_err(result)))
             return result.error;
 
+          if(is_reference)
+            handle_ref_pic(decoder, &slice_hdr, nal_ref_idc, idr_pic_flag);
+
+          /* (todo): move some stuffs in h264_finish_picture() */
+
           /* 7.4.1.2.4 Detection of the first VCL NAL unit of a primary coded picture */
           if(decoder->current_au.slice_count > 0 && is_new_picture(decoder, &slice_hdr, nal_ref_idc, idr_pic_flag))
           {
@@ -2366,7 +2405,7 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
             /* (todo): h264_begin_access_unit() */
           }
 
-          /* update the access unit */
+          /* first slice of new picture, update the access unit */
           if(decoder->current_au.slice_count == 0)
           {
             struct h264_access_unit* au   = &decoder->current_au;
@@ -2377,7 +2416,7 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
             au->bottom_field_flag         = slice_hdr.bottom_field_flag;
             au->idr_pic_flag              = idr_pic_flag;
             au->rtp_timestamp             = packet->timestamp;
-            au->is_reference              = nal_ref_idc != 0;
+            au->is_reference              = is_reference;
             au->field_pic_flag            = slice_hdr.field_pic_flag;
             au->is_intra                  = 0;
             au->complementary_field_pair  = 0;

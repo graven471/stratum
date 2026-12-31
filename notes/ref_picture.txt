@@ -1,0 +1,9 @@
+# 8.2.5 Decoded reference picture marking process
+
+A decoded picture with `nal_ref_idc` not equal to 0, referred to as a reference picture,
+is marked as "used for short-term reference" or "used for long-term reference". For a
+decoded reference frame, both of its fields are marked the same as the frame.
+
+A picture that is marked as "used for short-term reference" is identified by its FrameNum
+and, when it is a field, by its parity. A picture that is marked as "used for long-term reference"
+is identified by its LongTermFrameIdx and, when it is a field, by its parity.

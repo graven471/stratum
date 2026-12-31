@@ -127,6 +127,7 @@ int main(int argc, char** argv)
           .flags     = ARENA_FLAG_NONE,
       }};
 
+  /* (fixme): do not put this on stack */
   struct h264_decoder decoder = sz_unwrap(h264_decoder_init(&dec_cfg));
 
   struct lumen_buffer video_buffer = {};
