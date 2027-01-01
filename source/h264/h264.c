@@ -1911,8 +1911,7 @@ static __always_inline void h264_finalize_access_unit(struct h264_decoder* decod
   picture->sequence_parameter_set_id = 0;
   picture->complementary_field_pair  = 0;
   picture->bottom_field_flag         = 0;
-  picture->pic_order_cnt[0]          = 0;
-  picture->pic_order_cnt[1]          = 0;
+  picture->poc                       = (struct h264_poc){0};
   picture->slice_count               = 0;
   picture->bitstream_size            = 0;
 }
@@ -1925,12 +1924,16 @@ struct h264_poc_result
   i32 pic_order_cnt_msb;
 };
 
-sz_no_discard static inline struct h264_poc_result h264_derive_poc_type0(const struct h264_slice_header* slice,
-    const struct h264_decoder* decoder,
-    const bool                 idr_pic_flag)
+static inline bool h264_derive_poc_type0(const struct h264_slice_header* slice,
+    struct h264_decoder*                                                 decoder,
+    const bool                                                           idr_pic_flag)
 {
+  assert(decoder != nullptr);
   const struct h264_poc_state* poc                   = &decoder->h264_poc_state;
+  struct h264_picture*         curr_pic              = &decoder->current_picture;
   const u32                    max_pic_order_cnt_lsb = decoder->active_sps->max_pic_order_cnt_lsb;
+  assert(slice != nullptr);
+  assert(decoder->active_sps != nullptr);
 
   i64 pic_order_cnt_msb      = 0;
   i64 prev_pic_order_cnt_msb = 0;
@@ -1941,15 +1944,7 @@ sz_no_discard static inline struct h264_poc_result h264_derive_poc_type0(const s
     if(poc->prev_ref_has_mmco5)
     {
       if(!poc->prev_ref_bottom_field_flag)
-      {
-        prev_pic_order_cnt_msb = 0;
         prev_pic_order_cnt_lsb = poc->prev_ref_top_poc;
-      }
-      else
-      {
-        prev_pic_order_cnt_msb = 0;
-        prev_pic_order_cnt_lsb = 0;
-      }
     }
     else
     {
@@ -1970,35 +1965,59 @@ sz_no_discard static inline struct h264_poc_result h264_derive_poc_type0(const s
   else
     pic_order_cnt_msb = prev_pic_order_cnt_msb;
 
-  /* [0] is TopFieldOrderCnt and [1] is BottomFieldOrderCnt */
-  i64 pic_order_cnt[2] = {};
+  i64 top_field_order_cnt    = 0;
+  i64 bottom_field_order_cnt = 0;
 
   /* (8-4) */
   if(!slice->bottom_field_flag)
-    pic_order_cnt[0] = pic_order_cnt_msb + slice->pic_order_cnt_lsb;
+    top_field_order_cnt = pic_order_cnt_msb + slice->pic_order_cnt_lsb;
 
   /* (8-5) */
-  if(!slice->field_pic_flag || slice->bottom_field_flag)
+  if(!slice->field_pic_flag)
+    bottom_field_order_cnt = top_field_order_cnt + slice->delta_pic_order_cnt_bottom;
+  else if(slice->bottom_field_flag)
+    bottom_field_order_cnt = pic_order_cnt_msb + slice->pic_order_cnt_lsb;
+
+  /* Validate before narrowing */
+  if(unlikely(pic_order_cnt_msb < INT32_MIN || pic_order_cnt_msb > INT32_MAX
+              || top_field_order_cnt < INT32_MIN || top_field_order_cnt > INT32_MAX
+              || bottom_field_order_cnt < INT32_MIN || bottom_field_order_cnt > INT32_MAX))
+    return false;
+
+  curr_pic->poc.top           = (i32)top_field_order_cnt;
+  curr_pic->poc.bottom        = (i32)bottom_field_order_cnt;
+  curr_pic->pic_order_cnt_msb = (i32)pic_order_cnt_msb;
+  curr_pic->pic_order_cnt_lsb = slice->pic_order_cnt_lsb;
+
+  return true;
+}
+
+sz_no_discard static inline i64 h264_derive_frame_num_offset(const u32 max_frame_num,
+    const u32                                                          prev_frame_num,
+    const u32                                                          frame_num,
+    const i32                                                          prev_frame_num_offset,
+    const bool                                                         prev_has_mmco5,
+    const bool                                                         idr_pic_flag)
+{
+  i64 frame_num_offset = 0;
+
+  /* (8-6) */
+  if(!idr_pic_flag && !prev_has_mmco5)
   {
-    if(!slice->field_pic_flag)
-      pic_order_cnt[1] = pic_order_cnt[0] + slice->delta_pic_order_cnt_bottom;
-    else
-      pic_order_cnt[1] = pic_order_cnt_msb + slice->pic_order_cnt_lsb;
+    frame_num_offset = prev_frame_num_offset;
+
+    if(prev_frame_num > frame_num)
+      frame_num_offset += max_frame_num;
   }
 
-  return (struct h264_poc_result){
-      .pic_order_cnt[0]  = (i32)pic_order_cnt[0],
-      .pic_order_cnt[1]  = (i32)pic_order_cnt[1],
-      .pic_order_cnt_msb = (i32)pic_order_cnt_msb,
-      .frame_num_offset  = 0,
-  };
+  return frame_num_offset;
 }
 
 /* 8.2.1.2 Decoding process for picture order count type 1 */
-sz_no_discard static inline struct h264_poc_result h264_derive_poc_type1(const struct h264_slice_header* slice,
-    const struct h264_decoder* decoder,
-    const u8                   nal_ref_idc,
-    const bool                 idr_pic_flag)
+sz_no_discard static inline bool h264_derive_poc_type1(const struct h264_slice_header* slice,
+    struct h264_decoder*                                                               decoder,
+    const u8                                                                           nal_ref_idc,
+    const bool                                                                         idr_pic_flag)
 { /*
      Input to this process is FrameNumOffset of the previous picture in decoding order as specified in this clpicturese.
      Outputs of this process are either or both TopFieldOrderCnt or BottomFieldOrderCnt.
@@ -2009,28 +2028,16 @@ sz_no_discard static inline struct h264_poc_result h264_derive_poc_type1(const s
       Let prevFrameNum be equal to the frame_num of the previous picture in decoding order
   */
 
-  const struct h264_poc_state* poc           = &decoder->h264_poc_state;
-  const u32                    max_frame_num = decoder->active_sps->max_frame_num;
+  assert(decoder != nullptr);
+  assert(slice != nullptr);
+  assert(decoder->active_sps != nullptr);
 
-  i64 prev_frame_num_offset = 0;
+  const struct h264_sequence_parameter_set* sps      = decoder->active_sps;
+  const struct h264_poc_state*              poc      = &decoder->h264_poc_state;
+  struct h264_picture*                      curr_pic = &decoder->current_picture;
 
-  if(!idr_pic_flag)
-  {
-    if(poc->prev_has_mmco5)
-      prev_frame_num_offset = 0;
-    else
-      prev_frame_num_offset = poc->prev_frame_num_offset;
-  }
-
-  i64 frame_num_offset = 0;
-
-  /* (8-6) */
-  if(idr_pic_flag)
-    frame_num_offset = 0;
-  else if(poc->prev_frame_num > slice->frame_num)
-    frame_num_offset = prev_frame_num_offset + (i64)max_frame_num;
-  else
-    frame_num_offset = prev_frame_num_offset;
+  const i64 frame_num_offset = h264_derive_frame_num_offset(sps->max_frame_num, poc->prev_frame_num,
+      slice->frame_num, poc->prev_frame_num_offset, poc->prev_has_mmco5, idr_pic_flag);
 
   i64 abs_frame_num = 0;
 
@@ -2068,181 +2075,157 @@ sz_no_discard static inline struct h264_poc_result h264_derive_poc_type1(const s
   if(nal_ref_idc == 0)
     expected_pic_order_cnt += decoder->active_sps->offset_for_non_ref_pic;
 
-  /* [0] is TopFieldOrderCnt and [1] is BottomFieldOrderCnt */
-  i64 pic_order_cnt[2] = {};
+  i64 top_field_order_cnt    = 0;
+  i64 bottom_field_order_cnt = 0;
 
   /* The variables TopFieldOrderCnt or BottomFieldOrderCnt are derived as specified by the following pseudo-code: */
   if(!slice->field_pic_flag)
   {
-    pic_order_cnt[0] = expected_pic_order_cnt + (i64)slice->delta_pic_order_cnt[0];
-    pic_order_cnt[1] = pic_order_cnt[0] + (i64)decoder->active_sps->offset_for_top_to_bottom_field
-                       + (i64)slice->delta_pic_order_cnt[1];
+    top_field_order_cnt = expected_pic_order_cnt + (i64)slice->delta_pic_order_cnt[0];
+    bottom_field_order_cnt = top_field_order_cnt + (i64)decoder->active_sps->offset_for_top_to_bottom_field
+                             + (i64)slice->delta_pic_order_cnt[1];
   }
   else if(!slice->bottom_field_flag)
-  {
-    pic_order_cnt[0] = expected_pic_order_cnt + (i64)slice->delta_pic_order_cnt[0];
-  }
+    top_field_order_cnt = expected_pic_order_cnt + (i64)slice->delta_pic_order_cnt[0];
   else
-  {
-    pic_order_cnt[1] = expected_pic_order_cnt + (i64)decoder->active_sps->offset_for_top_to_bottom_field
-                       + (i64)slice->delta_pic_order_cnt[0];
-  }
+    bottom_field_order_cnt = expected_pic_order_cnt + (i64)decoder->active_sps->offset_for_top_to_bottom_field
+                             + (i64)slice->delta_pic_order_cnt[0];
 
-  return (struct h264_poc_result){
-      .pic_order_cnt[0]  = (i32)pic_order_cnt[0],
-      .pic_order_cnt[1]  = (i32)pic_order_cnt[1],
-      .frame_num_offset  = (i32)frame_num_offset,
-      .pic_order_cnt_msb = 0,
-  };
+  /* Validate before narrowing */
+  if(unlikely(top_field_order_cnt < INT32_MIN || top_field_order_cnt > INT32_MAX
+              || bottom_field_order_cnt < INT32_MIN || bottom_field_order_cnt > INT32_MAX
+              || frame_num_offset < INT32_MIN || frame_num_offset > INT32_MAX))
+    return false;
+
+  curr_pic->frame_num_offset = (i32)frame_num_offset;
+  curr_pic->poc.top          = (i32)top_field_order_cnt;
+  curr_pic->poc.bottom       = (i32)bottom_field_order_cnt;
+
+  return true;
 }
 
 /* 8.2.1.3 Decoding process for picture order count type 2 */
-sz_no_discard static inline struct h264_poc_result h264_derive_poc_type2(const struct h264_slice_header* slice,
-    const struct h264_decoder* decoder,
-    const u8                   nal_ref_idc,
-    const bool                 idr_pic_flag)
+sz_no_discard static inline bool h264_derive_poc_type2(const struct h264_slice_header* slice,
+    struct h264_decoder*                                                               decoder,
+    const u8                                                                           nal_ref_idc,
+    const bool                                                                         idr_pic_flag)
 {
   /*
      Outputs of this process are either or both TopFieldOrderCnt or BottomFieldOrderCnt.
      Let prevFrameNum be equal to the frame_num of the previous picture in decoding order.
   */
 
-  const struct h264_poc_state* poc           = &decoder->h264_poc_state;
-  const u32                    max_frame_num = decoder->active_sps->max_frame_num;
+  assert(decoder != nullptr);
+  assert(slice != nullptr);
+  assert(decoder->active_sps != nullptr);
 
-  i64 prev_frame_num_offset = 0;
+  const struct h264_sequence_parameter_set* sps      = decoder->active_sps;
+  const struct h264_poc_state*              poc      = &decoder->h264_poc_state;
+  struct h264_picture*                      curr_pic = &decoder->current_picture;
+
+  const i64 frame_num_offset = h264_derive_frame_num_offset(sps->max_frame_num, poc->prev_frame_num,
+      slice->frame_num, poc->prev_frame_num_offset, poc->prev_has_mmco5, idr_pic_flag);
+
+  i64 temp_pic_order_cnt = 0;
 
   if(!idr_pic_flag)
   {
-    if(poc->prev_has_mmco5)
-      prev_frame_num_offset = 0;
-    else
-      prev_frame_num_offset = poc->prev_frame_num_offset;
-  }
-
-  i64 frame_num_offset = 0;
-
-  if(idr_pic_flag)
-    frame_num_offset = 0;
-  else if(poc->prev_frame_num > slice->frame_num)
-    frame_num_offset = prev_frame_num_offset + (i64)max_frame_num;
-  else
-    frame_num_offset = prev_frame_num_offset;
-
-  i32 temp_pic_order_cnt = 0;
-
-  if(idr_pic_flag)
-    temp_pic_order_cnt = 0;
-  else if(nal_ref_idc == 0)
-    temp_pic_order_cnt = 2 * (frame_num_offset + (i64)slice->frame_num) - 1;
-  else
     temp_pic_order_cnt = 2 * (frame_num_offset + (i64)slice->frame_num);
 
-  /* [0] is TopFieldOrderCnt and [1] is BottomFieldOrderCnt */
-  i64 pic_order_cnt[2] = {};
+    if(nal_ref_idc == 0)
+      temp_pic_order_cnt -= 1;
+  }
+
+  i64 top_field_order_cnt    = 0;
+  i64 bottom_field_order_cnt = 0;
 
   if(!slice->field_pic_flag)
   {
-    pic_order_cnt[0] = temp_pic_order_cnt;
-    pic_order_cnt[1] = temp_pic_order_cnt;
+    top_field_order_cnt    = temp_pic_order_cnt;
+    bottom_field_order_cnt = temp_pic_order_cnt;
   }
   else if(slice->bottom_field_flag)
-    pic_order_cnt[1] = temp_pic_order_cnt;
+    bottom_field_order_cnt = temp_pic_order_cnt;
   else
-    pic_order_cnt[0] = temp_pic_order_cnt;
+    top_field_order_cnt = temp_pic_order_cnt;
 
-  return (struct h264_poc_result){.pic_order_cnt[0] = (i32)pic_order_cnt[0],
-      .pic_order_cnt[1]                             = (i32)pic_order_cnt[1],
-      .pic_order_cnt_msb                            = (i32)temp_pic_order_cnt,
-      .frame_num_offset                             = (i32)frame_num_offset};
+  /* Validate before narrowing */
+  if(unlikely(top_field_order_cnt < INT32_MIN || top_field_order_cnt > INT32_MAX
+              || bottom_field_order_cnt < INT32_MIN || bottom_field_order_cnt > INT32_MAX
+              || frame_num_offset < INT32_MIN || frame_num_offset > INT32_MAX))
+    return false;
+
+  curr_pic->poc.top          = (i32)top_field_order_cnt;
+  curr_pic->poc.bottom       = (i32)bottom_field_order_cnt;
+  curr_pic->frame_num_offset = (i32)frame_num_offset;
+
+  return true;
 }
 
-sz_no_discard static inline struct h264_poc_result h264_derive_poc(struct h264_decoder* decoder,
-    const struct h264_slice_header*                                                     slice,
-    const u32  pic_order_cnt_type,
-    const u8   nal_ref_idc,
-    const bool idr_pic_flag)
+sz_no_discard static inline bool h264_derive_poc(struct h264_decoder* decoder,
+    const struct h264_slice_header*                                   slice,
+    const u32                                                         pic_order_cnt_type,
+    const u8                                                          nal_ref_idc,
+    const bool                                                        idr_pic_flag)
 {
-  struct h264_poc_result result = {};
-
   switch(pic_order_cnt_type)
   {
     case 0:
-      result = h264_derive_poc_type0(slice, decoder, idr_pic_flag);
-      break;
+      return h264_derive_poc_type0(slice, decoder, idr_pic_flag);
 
     case 1:
-      result = h264_derive_poc_type1(slice, decoder, nal_ref_idc, idr_pic_flag);
-      break;
+      return h264_derive_poc_type1(slice, decoder, nal_ref_idc, idr_pic_flag);
 
     case 2:
-      result = h264_derive_poc_type2(slice, decoder, nal_ref_idc, idr_pic_flag);
-      break;
+      return h264_derive_poc_type2(slice, decoder, nal_ref_idc, idr_pic_flag);
 
     default:
-      fprintf(stderr, "[ERROR]: Invalid pic_order_cnt_type %u handle this instead error", pic_order_cnt_type);
-      break;
+      SZ_DEBUG_LOG("Invalid pic_order_cnt_type %u handle this instead error", pic_order_cnt_type);
+      return false;
   }
-
-  return result;
 }
 
-static inline void h264_update_poc_state(struct h264_decoder* decoder,
-    const h264_slice_header*                                  curr_slice,
-    const u8                                                  nal_ref_idc,
-    const bool                                                idr_pic_flag)
+static inline void h264_commit_poc_state(struct h264_decoder* decoder)
 {
-  struct h264_poc_state* poc = &decoder->h264_poc_state;
+  assert(decoder != nullptr);
 
-  const struct h264_poc_result poc_res = h264_derive_poc(
-      decoder, curr_slice, decoder->active_sps->pic_order_cnt_type, nal_ref_idc, idr_pic_flag);
+  struct h264_poc_state*     poc       = &decoder->h264_poc_state;
+  const struct h264_picture* pic       = &decoder->current_picture;
+  const bool                 has_mmco5 = decoder->current_has_mmco5;
 
-  /* update for every picture */
-  poc->prev_has_mmco5                       = curr_slice->has_mmco5;
-  poc->prev_frame_num                       = curr_slice->has_mmco5 ? 0 : curr_slice->frame_num;
-  poc->prev_frame_num_offset                = poc_res.frame_num_offset;
-  decoder->current_picture.pic_order_cnt[0] = poc_res.pic_order_cnt[0];
-  decoder->current_picture.pic_order_cnt[1] = poc_res.pic_order_cnt[1];
+  /* Previous picture in decoding order */
+  poc->prev_has_mmco5        = has_mmco5;
+  poc->prev_frame_num        = has_mmco5 ? 0 : pic->frame_num;
+  poc->prev_frame_num_offset = has_mmco5 ? 0 : pic->frame_num_offset;
 
-  /* reference picture only */
-  if(nal_ref_idc != 0)
+  /* Previous reference picture in decoding order */
+  if(pic->is_reference)
   {
-    poc->prev_pic_order_cnt_msb     = poc_res.pic_order_cnt_msb;
-    poc->prev_pic_order_cnt_lsb     = curr_slice->pic_order_cnt_lsb;
-    poc->prev_ref_has_mmco5         = curr_slice->has_mmco5;
-    poc->prev_ref_bottom_field_flag = curr_slice->field_pic_flag && curr_slice->bottom_field_flag;
+    poc->prev_ref_has_mmco5         = has_mmco5;
+    poc->prev_ref_bottom_field_flag = pic->field_pic_flag && pic->bottom_field_flag;
 
-    i32 top = poc_res.pic_order_cnt[0];
-    if(curr_slice->has_mmco5)
-      top = curr_slice->field_pic_flag ? 0 : top - sz_min(top, poc_res.pic_order_cnt[1]);
-    poc->prev_ref_top_poc = top;
+    if(decoder->active_sps->pic_order_cnt_type == 0)
+    {
+      poc->prev_pic_order_cnt_msb = pic->pic_order_cnt_msb;
+      poc->prev_pic_order_cnt_lsb = pic->pic_order_cnt_lsb;
+      poc->prev_ref_top_poc       = pic->poc.top;
+    }
   }
 }
 
-static inline void handle_ref_pic(struct h264_decoder* decoder,
-    const struct h264_slice_header*                    slice,
-    const u8                                           nal_ref_idc,
-    const u8                                           idr_pic_flag)
+sz_no_discard static inline i32 h264_dpb_frame_num_wrap(const struct h264_decoder* decoder, const u32 slot_id)
 {
-  struct h264_dpb_slot             slot    = {};
-  const struct h264_picture* const picture = &decoder->current_picture;
+  assert(decoder != nullptr);
+  assert(slot_id < H264_DPB_MAX_SLOTS);
 
-  i64 frame_num_wrap = 0;
+  const struct h264_picture*  pic  = &decoder->current_picture;
+  const struct h264_dpb_slot* slot = &decoder->dpb.slots[slot_id];
 
-  /* (8-27) deriving FrameNumWrap
-   * the value of frame_num used in Equation 8-27 is the frame_num
-   * in the slice header(s) for the current picture.
-   */
-  if(slot.frame_num > picture->frame_num)
-    frame_num_wrap = (i64)slot.frame_num - (i64)decoder->active_sps->max_frame_num;
-  else
-    frame_num_wrap = (i64)slot.frame_num;
+  /* (8-27) */
+  if(slot->frame_num > pic->frame_num)
+    return (i32)slot->frame_num - (i32)decoder->active_sps->max_frame_num;
 
-  i64 pic_num = 0;
-
-  /* (8-28) */
-  if(picture->field_pic_flag == 0)
-    pic_num = frame_num_wrap;
+  return (i32)slot->frame_num;
 }
 
 /* 8.2.5.3 Sliding window decoded reference picture marking process */
@@ -2407,9 +2390,8 @@ static inline bool h264_handle_memory_management_control_operation(struct h264_d
             struct h264_dpb_slot* s = &dpb->slots[k];
 
             if((u32)s->long_term_frame_idx == mmco->long_term_frame_idx)
-            {
+              /* adjö, Verabschiedung, Tot straks  */
               s->reference = H264_REFERENCE_NONE;
-            }
           } /* <- if reference == ..._LONG */
         } /* <- for loop */
 
@@ -2477,6 +2459,135 @@ static inline bool h264_reference_picture_marking(struct h264_decoder* decoder, 
     dpb->slots[curr_slot].reference = H264_REFERENCE_SHORT;
 
   return true;
+}
+
+static inline void h264_dpb_update_frame_num_wrap(struct h264_decoder* decoder)
+{
+  struct h264_dpb* dpb = &decoder->dpb;
+
+  for(u32 i = 0; i < H264_DPB_MAX_SLOTS; i++)
+  {
+    struct h264_dpb_slot* slot = &dpb->slots[i];
+
+    if(slot->reference != H264_REFERENCE_SHORT)
+      continue;
+
+    slot->frame_num_wrap = h264_dpb_frame_num_wrap(decoder, i);
+  }
+}
+
+static inline bool h264_finish_picture(struct h264_decoder* decoder)
+{
+  assert(decoder != nullptr);
+
+  const struct h264_sequence_parameter_set* sps       = decoder->active_sps;
+  const struct h264_picture_parameter_set*  pps       = decoder->active_pps;
+  struct h264_picture*                      prev_pic  = &decoder->current_picture;
+  struct h264_dpb*                          dpb       = &decoder->dpb;
+  struct h264_poc_state*                    poc_state = &decoder->h264_poc_state;
+  assert(sps != nullptr && pps != nullptr && dpb != nullptr && poc_state != nullptr);
+
+  SZ_DEBUG_LOG(
+      "[FINISH] frame=%u slices=%u bytes=%zu "
+      "ref=%u idr=%u top=%d bottom=%d mmco5=%u",
+      prev_pic->frame_num, prev_pic->slice_count, prev_pic->bitstream_size, prev_pic->is_reference,
+      prev_pic->idr_pic_flag, prev_pic->poc.top, prev_pic->poc.bottom, decoder->current_has_mmco5);
+
+  const i32 slot_id = h264_dpb_find_free(dpb);
+
+  if(unlikely(slot_id == -1))
+    return false;
+
+  struct h264_dpb_slot* slot = &dpb->slots[slot_id];
+
+  /* Initialize current slot */
+  slot->poc                 = prev_pic->poc;
+  slot->frame_num           = prev_pic->frame_num;
+  slot->reference           = H264_REFERENCE_NONE;
+  slot->long_term_frame_idx = 0;
+  slot->frame_num_wrap      = h264_dpb_frame_num_wrap(decoder, slot_id);
+
+  /* 8.2.4.1 */
+  h264_dpb_update_frame_num_wrap(decoder);
+
+  /* TODO: Vulkan Video decode */
+
+  /* 8.2.5.1 */
+  if(prev_pic->is_reference)
+  {
+    if(unlikely(!h264_reference_picture_marking(decoder, slot_id)))
+      return false;
+  }
+
+  h264_commit_poc_state(decoder);
+
+  return true;
+}
+
+static inline void h264_begin_picture(struct h264_decoder* decoder,
+    const struct h264_slice_header*                        slice,
+    const u32                                              rtp_timestamp,
+    const u8                                               nal_ref_idc,
+    const u8                                               idr_pic_flag)
+{
+  assert(decoder != nullptr && slice != nullptr);
+
+  const struct h264_sequence_parameter_set* sps = decoder->active_sps;
+  const struct h264_picture_parameter_set*  pps = decoder->active_pps;
+  struct h264_picture*                      pic = &decoder->current_picture;
+  assert(sps != nullptr && pps != nullptr);
+  assert(pic->slice_count == 0);
+  assert(pic->bitstream_size == 0);
+
+  if(unlikely(!h264_derive_poc(decoder, slice, sps->pic_order_cnt_type, nal_ref_idc, idr_pic_flag)))
+  {
+    SZ_DEBUG_LOG("Failed to derive poc");
+    return;
+  }
+
+  pic->idr_pic_flag              = idr_pic_flag;
+  pic->idr_pic_id                = idr_pic_flag ? slice->idr_pic_id : 0;
+  pic->is_reference              = nal_ref_idc != 0;
+  pic->frame_num                 = slice->frame_num;
+  pic->sequence_parameter_set_id = pps->seq_parameter_set_id;
+  pic->field_pic_flag            = slice->field_pic_flag;
+  pic->picture_parameter_set_id  = pps->pic_parameter_set_id;
+  pic->rtp_timestamp             = rtp_timestamp;
+  pic->bottom_field_flag         = slice->bottom_field_flag;
+  pic->idr                       = idr_pic_flag;
+  pic->nal_ref_idc               = nal_ref_idc;
+  pic->complementary_field_pair  = 0;
+  pic->bitstream_size            = 0;
+  pic->slice_count               = 0;
+  pic->is_intra                  = 0; /* (todo): handle intra */
+
+  decoder->current_has_mmco5 = slice->has_mmco5;
+}
+
+static inline void h264_save_prev_slice_info(const struct h264_sequence_parameter_set* sps,
+    struct h264_prev_slice_info*                                                       prev,
+    const struct h264_slice_header*                                                    curr,
+    const u8                                                                           nal_ref_idc,
+    const u8                                                                           idr_pic_flag)
+{
+  assert(prev != nullptr);
+  assert(sps != nullptr);
+
+  *prev = (struct h264_prev_slice_info){
+      .slice_type                 = curr->slice_type,
+      .pic_order_cnt_type         = sps->pic_order_cnt_type,
+      .pic_order_cnt_lsb          = curr->pic_order_cnt_lsb,
+      .delta_pic_order_cnt[0]     = curr->delta_pic_order_cnt[0],
+      .delta_pic_order_cnt[1]     = curr->delta_pic_order_cnt[1],
+      .delta_pic_order_cnt_bottom = curr->delta_pic_order_cnt_bottom,
+      .frame_num                  = curr->frame_num,
+      .idr_pic_id                 = curr->idr_pic_id,
+      .pic_parameter_set_id       = curr->pic_parameter_set_id,
+      .field_pic_flag             = curr->field_pic_flag,
+      .nal_ref_idc                = nal_ref_idc,
+      .idr_pic_flag               = idr_pic_flag,
+      .bottom_field_flag          = curr->bottom_field_flag,
+  };
 }
 
 sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, const struct rtp_packet* packet)
@@ -2598,11 +2709,6 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
           if(unlikely(sz_is_err(result)))
             return result.error;
 
-          if(is_reference)
-            handle_ref_pic(decoder, &slice_hdr, nal_ref_idc, idr_pic_flag);
-
-          /* (todo): move some stuffs in h264_finish_picture() */
-
           /* 7.4.1.2.4 Detection of the first VCL NAL unit of a primary coded picture */
           if(decoder->current_picture.slice_count > 0
               && is_new_picture(decoder, &slice_hdr, nal_ref_idc, idr_pic_flag))
@@ -2611,72 +2717,57 @@ sz_no_discard h264_result h264_process_rtp_packet(struct h264_decoder* decoder, 
             const struct h264_picture*         picture = &decoder->current_picture;
             const struct h264_prev_slice_info* prev    = &decoder->prev_slice_info;
 
+            /* so here is the idea we update prev_slice_info on every accepted slice
+               we update h264_picture only here once, we update h264_poc only after reference marking
+            */
+
             /* temp dump */
-            fprintf(stderr,
-                "[H264][picture] RTP_TS=%u | frame_num=%u | SPS=%u | PPS=%u | "
-                "IDR=%u | idr_pic_id=%u | intra=%u | ref=%u | nal_ref_idc=%u | "
-                "slice_type=%u | slices=%u | bytes=%zu | "
-                "POC_type=%u | POC_lsb=%u | POC=[%d, %d] | "
-                "field=%u | bottom=%u | complementary=%u\n",
-                (unsigned)picture->rtp_timestamp, (unsigned)picture->frame_num,
-                (unsigned)picture->sequence_parameter_set_id, (unsigned)picture->picture_parameter_set_id,
-                (unsigned)picture->idr_pic_flag, (unsigned)picture->idr_pic_id,
-                (unsigned)picture->is_intra, (unsigned)picture->is_reference, (unsigned)prev->nal_ref_idc,
-                (unsigned)(prev->slice_type), (unsigned)picture->slice_count, picture->bitstream_size,
-                (unsigned)prev->pic_order_cnt_type, (unsigned)prev->pic_order_cnt_lsb,
-                (int)picture->pic_order_cnt[0], (int)picture->pic_order_cnt[1], (unsigned)picture->field_pic_flag,
-                (unsigned)picture->bottom_field_flag, (unsigned)picture->complementary_field_pair);
+            //             fprintf(stderr,
+            //                 "[H264][picture] RTP_TS=%u | frame_num=%u | SPS=%u | PPS=%u | "
+            //                 "IDR=%u | idr_pic_id=%u | intra=%u | ref=%u | nal_ref_idc=%u | "
+            //                 "slice_type=%u | slices=%u | bytes=%zu | "
+            //                 "POC_type=%u | POC_lsb=%u | POC=[%d, %d] | "
+            //                 "field=%u | bottom=%u | complementary=%u\n",
+            //                 (unsigned)picture->rtp_timestamp, (unsigned)picture->frame_num,
+            //                 (unsigned)picture->sequence_parameter_set_id, (unsigned)picture->picture_parameter_set_id,
+            //                 (unsigned)picture->idr_pic_flag, (unsigned)picture->idr_pic_id,
+            //                 (unsigned)picture->is_intra, (unsigned)picture->is_reference, (unsigned)prev->nal_ref_idc,
+            //                 (unsigned)(prev->slice_type % 5), (unsigned)picture->slice_count, picture->bitstream_size,
+            //                 (unsigned)prev->pic_order_cnt_type, (unsigned)prev->pic_order_cnt_lsb,
+            //                 (int)picture->poc.top, (int)picture->poc.bottom, (unsigned)picture->field_pic_flag,
+            //                 (unsigned)picture->bottom_field_flag, (unsigned)picture->complementary_field_pair);
+            //
+            //             fprintf(stderr, "          slice_offsets = [");
+            //
+            //             for(u32 i = 0; i < picture->slice_count; ++i)
+            //               fprintf(stderr, "%s%u", i ? ", " : "", (unsigned)picture->slice_offsets[i]);
+            //
+            //             fprintf(stderr, "]\n");
 
-            fprintf(stderr, "          slice_offsets = [");
+            SZ_DEBUG_LOG("Beginning of the new picture prev_pic: [timestamp = %u, frame_num = %u], new_pic: [timestamp = %u, frame_num = %u]",
+                picture->rtp_timestamp, picture->frame_num, packet->timestamp, slice_hdr.frame_num);
 
-            for(u32 i = 0; i < picture->slice_count; ++i)
-              fprintf(stderr, "%s%u", i ? ", " : "", (unsigned)picture->slice_offsets[i]);
-
-            fprintf(stderr, "]\n");
-
+            h264_finish_picture(decoder);
             h264_finalize_access_unit(decoder);
-            h264_update_poc_state(decoder, &slice_hdr, nal_ref_idc, idr_pic_flag);
+            h264_commit_poc_state(decoder);
             /* (todo): h264_begin_access_unit() */
           }
 
           /* first slice of new picture, update the access unit */
           if(decoder->current_picture.slice_count == 0)
           {
-            struct h264_picture* picture       = &decoder->current_picture;
-            picture->picture_parameter_set_id  = slice_hdr.pic_parameter_set_id;
-            picture->sequence_parameter_set_id = decoder->active_sps->seq_parameter_set_id;
-            picture->idr_pic_id                = idr_pic_flag ? slice_hdr.idr_pic_id : 0;
-            picture->frame_num                 = slice_hdr.frame_num;
-            picture->bottom_field_flag         = slice_hdr.bottom_field_flag;
-            picture->idr_pic_flag              = idr_pic_flag;
-            picture->rtp_timestamp             = packet->timestamp;
-            picture->is_reference              = is_reference;
-            picture->field_pic_flag            = slice_hdr.field_pic_flag;
-            decoder->current_marking           = slice_hdr.dec_ref_pic_marking;
-            picture->is_intra                  = 0;
-            picture->complementary_field_pair  = 0;
+            h264_begin_picture(decoder, &slice_hdr, packet->timestamp, nal_ref_idc, idr_pic_flag);
+            SZ_DEBUG_LOG("First slice of the new picture frame num = %u\n", slice_hdr.frame_num);
           }
 
           /* [00 00 00 01] [nal_header] [slice_header] [slice_data] */
           if(unlikely(h264_append_annexb_slice(payload, decoder) != SZ_H264_OK))
             return SZ_H264_ERR_OUT_OF_MEMORY;
 
-          /* (todo): later abstract this into a separate function */
-          decoder->prev_slice_info = (struct h264_prev_slice_info){
-              .slice_type                 = slice_hdr.slice_type % 5,
-              .pic_order_cnt_type         = decoder->active_sps->pic_order_cnt_type,
-              .pic_order_cnt_lsb          = slice_hdr.pic_order_cnt_lsb,
-              .delta_pic_order_cnt[0]     = slice_hdr.delta_pic_order_cnt[0],
-              .delta_pic_order_cnt[1]     = slice_hdr.delta_pic_order_cnt[1],
-              .delta_pic_order_cnt_bottom = slice_hdr.delta_pic_order_cnt_bottom,
-              .frame_num                  = slice_hdr.frame_num,
-              .idr_pic_id                 = slice_hdr.idr_pic_id,
-              .pic_parameter_set_id       = slice_hdr.pic_parameter_set_id,
-              .field_pic_flag             = slice_hdr.field_pic_flag,
-              .nal_ref_idc                = nal_ref_idc,
-              .idr_pic_flag               = idr_pic_flag,
-              .bottom_field_flag          = slice_hdr.bottom_field_flag,
-          };
+          h264_save_prev_slice_info(
+              decoder->active_sps, &decoder->prev_slice_info, &slice_hdr, nal_ref_idc, idr_pic_flag);
+
+          assert(!is_new_picture(decoder, &slice_hdr, nal_ref_idc, idr_pic_flag));
 
           break;
 

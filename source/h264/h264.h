@@ -428,9 +428,13 @@ struct h264_decoder
     u8 is_intra;
     u8 is_reference;
     u8 complementary_field_pair;
-    /* (todo): replace this with struct h264_poc */
-    /* [0] = TopFieldOrderCnt and [1] = BottomFieldOrderCnt */
-    i32 pic_order_cnt[2];
+    u8 idr;
+    u8 nal_ref_idc;
+
+    i32             pic_order_cnt_msb;
+    u32             pic_order_cnt_lsb;
+    i32             frame_num_offset;
+    struct h264_poc poc;
   } current_picture;
 
   /* last picture that went through POC */
